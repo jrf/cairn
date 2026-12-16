@@ -1947,10 +1947,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     f.render_widget(list_block, list_area);
 
     let list_width = list_inner.width as usize;
-    // marker (" > ") + date (" 2026-12-15 ") + site ("{:>14}  ")
+    // marker (" > ") + indent + title
     let marker_width = 3;
-    let columns_width = DATE_COLUMN_WIDTH + SITE_COLUMN_WIDTH;
-    let title_max = list_width.saturating_sub(marker_width + columns_width);
+    let title_max = list_width.saturating_sub(marker_width + TITLE_INDENT);
 
     if app.filtered_indices.is_empty() {
         let is_query_importable = is_importable(&app.filter);
@@ -1999,30 +1998,35 @@ fn draw(f: &mut Frame, app: &mut App) {
             .map(|&idx| {
                 let b = &app.entries[idx].bookmark;
 
-                let date_str = b
-                    .added
-                    .as_deref()
-                    .map(|d| format!(" {} ", truncate_str(d, 10)))
-                    .unwrap_or_else(|| "            ".to_string());
-
-                let site_str = b
-                    .site
-                    .as_deref()
-                    .map(|s| format!("{:>14}  ", truncate_str(s, 14)))
-                    .unwrap_or_else(|| "                ".to_string());
-
-                // Long titles wrap under the title column; the date and
-                // site columns stay one line tall.
-                let mut title_lines = wrap_words(&b.title, title_max, MAX_TITLE_LINES).into_iter();
-                let mut lines = vec![Line::from(vec![
-                    Span::styled(date_str, s_date),
-                    Span::styled(site_str, s_author),
-                    Span::styled(title_lines.next().unwrap_or_default(), s_text),
-                ])];
-                let indent = " ".repeat(columns_width);
-                lines.extend(title_lines.map(|rest| {
-                    Line::from(vec![Span::raw(indent.clone()), Span::styled(rest, s_text)])
-                }));
+                // Rows show only the title, wrapped. The site, URL and
+                // added date are in the preview pane, and search still
+                // matches site and URL (see `entry_display`). Wrapped lines
+                // hang further right so each title's first line stands out.
+                let wrapped = wrap_words_hanging(
+                    &b.title,
+                    title_max,
+                    title_max.saturating_sub(HANGING_INDENT),
+                    MAX_TITLE_LINES,
+                );
+                // A trailing source such as " - YouTube" is drawn in the
+                // site colour, so the page name stands out.
+                let normalized = b.title.split_whitespace().collect::<Vec<_>>().join(" ");
+                let segments = match title_suffix_start(&normalized) {
+                    Some(split) => split_lines_at(&normalized, &wrapped, split),
+                    None => wrapped.into_iter().map(|l| vec![(l, false)]).collect(),
+                };
+                let lines: Vec<Line> = segments
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, parts)| {
+                        let indent = TITLE_INDENT + if i == 0 { 0 } else { HANGING_INDENT };
+                        let mut spans = vec![Span::raw(" ".repeat(indent))];
+                        spans.extend(parts.into_iter().map(|(text, is_suffix)| {
+                            Span::styled(text, if is_suffix { s_author } else { s_text })
+                        }));
+                        Line::from(spans)
+                    })
+                    .collect();
                 ListItem::new(lines)
             })
             .collect();
@@ -2616,25 +2620,47 @@ fn draw_preview(f: &mut Frame, app: &App, area: ratatui::layout::Rect, s: &Style
     }
 }
 
-const DATE_COLUMN_WIDTH: usize = 12;
-const SITE_COLUMN_WIDTH: usize = 16;
+/// Blank columns between the selection marker and the title.
+const TITLE_INDENT: usize = 1;
+/// Extra indent for a wrapped title's continuation lines.
+const HANGING_INDENT: usize = 2;
 /// Titles longer than this many lines end with an ellipsis.
 const MAX_TITLE_LINES: usize = 3;
 
 /// Word-wrap `s` to `width` display columns, using at most `max_lines`
 /// lines; overflow is cut with `…`. Words longer than a line are broken.
+#[cfg(test)]
 fn wrap_words(s: &str, width: usize, max_lines: usize) -> Vec<String> {
+    wrap_words_hanging(s, width, width, max_lines)
+}
+
+/// Like `wrap_words`, but the first line may be `first_width` wide and
+/// the continuation lines `rest_width`, for a hanging indent.
+fn wrap_words_hanging(
+    s: &str,
+    first_width: usize,
+    rest_width: usize,
+    max_lines: usize,
+) -> Vec<String> {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-    if width < 2 || max_lines == 0 {
+    if first_width < 2 || rest_width < 2 || max_lines == 0 {
         return vec![s.to_string()];
     }
+    let line_width = |line_index: usize| {
+        if line_index == 0 {
+            first_width
+        } else {
+            rest_width
+        }
+    };
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut current_width = 0;
     let mut truncated = false;
 
     'words: for word in s.split_whitespace() {
+        let width = line_width(lines.len());
         let word_width = word.width();
         let gap = usize::from(!current.is_empty());
         if current_width + gap + word_width <= width {
@@ -2655,6 +2681,7 @@ fn wrap_words(s: &str, width: usize, max_lines: usize) -> Vec<String> {
                 }
                 lines.push(std::mem::take(&mut current));
             }
+            let width = line_width(lines.len());
             if rest.width() <= width {
                 current.push_str(rest);
                 current_width = rest.width();
@@ -2677,6 +2704,7 @@ fn wrap_words(s: &str, width: usize, max_lines: usize) -> Vec<String> {
 
     if truncated {
         // Make room for the ellipsis on the last line.
+        let width = line_width(lines.len());
         while current_width + 1 > width {
             match current.pop() {
                 Some(ch) => current_width -= ch.width().unwrap_or(0),
@@ -2688,6 +2716,73 @@ fn wrap_words(s: &str, width: usize, max_lines: usize) -> Vec<String> {
     }
     lines.push(current);
     lines
+}
+
+/// Where a title's trailing source suffix begins, e.g. the " - YouTube"
+/// in "Syntakt Synthwave - YouTube" or " | IEEE Xplore". Returns the byte
+/// offset of the separator in `normalized` (the title with whitespace
+/// collapsed). Long tails such as "IT - Internal - ServiceNow CMDB CI
+/// Class: …" are part of the title, not a source, so they are left alone.
+fn title_suffix_start(normalized: &str) -> Option<usize> {
+    const SEPARATORS: [&str; 5] = [" | ", " - ", " · ", " — ", " – "];
+    const MAX_SUFFIX_CHARS: usize = 40;
+    let (pos, sep) = SEPARATORS
+        .iter()
+        .filter_map(|sep| normalized.rfind(sep).map(|p| (p, *sep)))
+        .max_by_key(|&(p, _)| p)?;
+    let suffix = &normalized[pos + sep.len()..];
+    if pos == 0 || suffix.is_empty() || suffix.chars().count() > MAX_SUFFIX_CHARS {
+        return None;
+    }
+    Some(pos)
+}
+
+/// Cut each wrapped line into `(text, is_suffix)` pieces, given the byte
+/// offset `split` in `normalized` where the suffix starts. The lines must
+/// come from wrapping `normalized`: each one is the next stretch of it,
+/// minus the space at a line break, possibly ending in an added `…`. If
+/// that does not hold, the rest is left unstyled rather than miscoloured.
+fn split_lines_at(normalized: &str, lines: &[String], split: usize) -> Vec<Vec<(String, bool)>> {
+    let mut pos = 0;
+    let mut in_sync = true;
+    lines
+        .iter()
+        .map(|line| {
+            if !in_sync {
+                return vec![(line.clone(), false)];
+            }
+            if normalized[pos..].starts_with(' ') && !line.starts_with(' ') {
+                pos += 1;
+            }
+            let rest = &normalized[pos..];
+            let (body, ellipsis) = if rest.starts_with(line.as_str()) {
+                (line.as_str(), "")
+            } else if let Some(body) = line.strip_suffix('…')
+                && rest.starts_with(body)
+            {
+                (body, "…")
+            } else {
+                in_sync = false;
+                return vec![(line.clone(), false)];
+            };
+            let (start, end) = (pos, pos + body.len());
+            pos = end;
+            let mut parts = Vec::new();
+            if split >= end {
+                parts.push((body.to_string(), false));
+            } else if split <= start {
+                parts.push((body.to_string(), true));
+            } else {
+                let cut = split - start;
+                parts.push((body[..cut].to_string(), false));
+                parts.push((body[cut..].to_string(), true));
+            }
+            if let Some(last) = parts.last_mut() {
+                last.0.push_str(ellipsis);
+            }
+            parts
+        })
+        .collect()
 }
 
 /// How many list items, starting at `offset`, fit in `height` rows.
@@ -2702,14 +2797,6 @@ fn items_that_fit(heights: &[usize], offset: usize, height: usize) -> usize {
         count += 1;
     }
     count.max(1)
-}
-
-fn truncate_str(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        s
-    } else {
-        &s[..s.floor_char_boundary(max)]
-    }
 }
 
 fn truncate_ellipsis(s: &str, max: usize) -> String {
@@ -3035,6 +3122,79 @@ mod wrap_tests {
         assert_eq!(SortMode::Title.next(false), SortMode::Added);
         assert_eq!(SortMode::Title.next(true), SortMode::Year);
         assert_eq!(SortMode::Year.next(false), SortMode::Added);
+    }
+
+    #[test]
+    fn title_suffix_is_a_short_trailing_source() {
+        fn suffix(t: &str) -> Option<&str> {
+            title_suffix_start(t).map(|i| &t[i..])
+        }
+        assert_eq!(
+            suffix("Syntakt Synthwave: New Beginning - YouTube"),
+            Some(" - YouTube")
+        );
+        assert_eq!(
+            suffix("207 5th Ave SW #805, Rochester, MN 55902 | MLS# 7097080 | Redfin"),
+            Some(" | Redfin")
+        );
+        assert_eq!(suffix("data - Google Drive"), Some(" - Google Drive"));
+        assert_eq!(
+            suffix("PS-NBI2K.md at main · cloneiq/Awesome-GI-Endoscopy-Datasets"),
+            Some(" · cloneiq/Awesome-GI-Endoscopy-Datasets")
+        );
+        assert_eq!(suffix("TPRM"), None);
+        assert_eq!(
+            suffix(
+                "IT - Internal - ServiceNow CMDB CI Class: Mapped Application Service [cmdb_ci_service_discovered]"
+            ),
+            None,
+            "a long tail is part of the title"
+        );
+        assert_eq!(
+            suffix("PRISM — Procedural Reporting and Intelligence and Statistical Modeling"),
+            None
+        );
+    }
+
+    #[test]
+    fn suffix_colouring_follows_wrapped_lines() {
+        let title = "User Accounts Access Roles | Mayo Clinic Cloud Documentation";
+        let split = title_suffix_start(title).unwrap();
+        let lines = wrap_words_hanging(title, 30, 28, 3);
+        assert_eq!(
+            split_lines_at(title, &lines, split),
+            vec![
+                vec![
+                    ("User Accounts Access Roles".to_string(), false),
+                    (" |".to_string(), true)
+                ],
+                vec![("Mayo Clinic Cloud".to_string(), true)],
+                vec![("Documentation".to_string(), true)],
+            ]
+        );
+    }
+
+    #[test]
+    fn suffix_colouring_keeps_the_ellipsis() {
+        let title = "Enhancing Lung Cancer Treatment | IEEE Xplore";
+        let split = title_suffix_start(title).unwrap();
+        let lines = wrap_words_hanging(title, 20, 18, 2);
+        let parts = split_lines_at(title, &lines, split);
+        assert_eq!(parts.len(), 2);
+        assert!(parts[1].last().unwrap().0.ends_with('…'));
+        let rejoined: String = parts.iter().flatten().map(|(t, _)| t.as_str()).collect();
+        assert!(rejoined.starts_with("Enhancing Lung"));
+    }
+
+    #[test]
+    fn hanging_wrap_gives_continuation_lines_less_room() {
+        // 10 columns for the first line, 8 after it.
+        assert_eq!(
+            wrap_words_hanging("aaaa bbbbb cccc dddd", 10, 8, 3),
+            vec!["aaaa bbbbb", "cccc", "dddd"]
+        );
+        let lines = wrap_words_hanging("aaaa bbbbb cccc dddd eeee ffff", 10, 8, 2);
+        assert_eq!(lines, vec!["aaaa bbbbb", "cccc…"]);
     }
 
     #[test]
