@@ -202,7 +202,6 @@ name = "cairn"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64",
  "chrono",
  "clap",
  "crossterm 0.28.1",
@@ -215,7 +214,6 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
- "sha2",
  "shellexpand",
  "slug",
  "tempfile",

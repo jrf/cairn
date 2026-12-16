@@ -24,6 +24,4 @@ toml = { version = "0.8", features = ["preserve_order"] }
 url = "2"
 
 [dev-dependencies]
-base64 = "0.22"
-sha2 = "0.10"
 tempfile = "3"

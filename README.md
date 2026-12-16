@@ -48,9 +48,6 @@ cairn restore <slug>                   # restore bookmark from the trash
 cairn trash list                       # show trashed bookmarks
 cairn trash empty                      # permanently delete the trash
 cairn migrate ~/Bookmarks              # copy an old folder library into the database
-cairn browser install                  # connect the Chrome extension (see below)
-cairn browser status                   # which browsers are connected, to which library
-cairn browser uninstall                # disconnect it again
 ```
 
 Adding a valid HTTP(S) URL saves it before attempting a network request. If metadata fetching fails, the bookmark remains saved and can be
@@ -73,16 +70,24 @@ Chrome's toolbar. It reads the page in the browser, where you are already
 logged in, so pages behind a login or SSO get their real title,
 description, and text. `cairn add` can't fetch those.
 
-Set it up once:
+Set it up once, from this repo (needs `jq`):
 
 ```
-cairn browser install
+just browser              # or: just browser work   (a library name or path)
 ```
 
-This writes the extension to `~/.local/share/cairn/chrome-extension` and
-tells Chrome, plus Edge or other Chrome-based browsers that are installed,
-how to start cairn. Then in `chrome://extensions`, turn on **Developer mode**
-and click **Load unpacked** on that folder.
+This builds and installs cairn, writes the extension to
+`~/.local/share/cairn/chrome-extension` (and `firefox-extension`), and tells
+each installed browser (Chrome, Edge, Brave, Chromium, Arc, Firefox) how to
+start cairn. Then in `chrome://extensions` (or `edge://extensions`), turn on
+**Developer mode** and click **Load unpacked** on that folder. In Firefox, use
+**Load Temporary Add-on** in `about:debugging`, or `just ext-sign` for a
+signed `.xpi` that stays installed.
+
+`just browser-status` shows what is connected; `just browser-uninstall`
+disconnects everything. `just ext-lint` and `just ext-package` check and zip
+the extension. All of it is in `scripts/browser-extension.sh`; cairn itself
+only answers the extension's requests.
 
 - **Click the toolbar icon** (or press ⌘⇧S) to open the popup. For a new
   page you can change the title and add tags (with suggestions from your
@@ -95,10 +100,10 @@ and click **Load unpacked** on that folder.
 
 Chrome starts `cairn` only for each save or lookup (native messaging):
 nothing runs in the background, and an open TUI shows new bookmarks
-within a second. The extension uses whichever library was active when you
-ran `cairn browser install`; run it again with `-L` to switch. After
-upgrading cairn, run `cairn browser install` again and click reload on the
-extension's card.
+within a second. The extension uses the library given to `just browser`
+(cairn's default if none); run it again to switch. After changing the
+extension, run `just browser` again and click reload on the extension's
+card.
 
 Search combines fuzzy matching over visible metadata with FTS5 matches across
 title, description, authors, site, tags, URL, and extracted article text.

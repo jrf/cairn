@@ -104,21 +104,6 @@ enum Command {
         /// Destination file (must not exist)
         dest: PathBuf,
     },
-    /// Connect the Chrome extension (save the current tab from the toolbar)
-    Browser {
-        #[command(subcommand)]
-        action: BrowserAction,
-    },
-}
-
-#[derive(Subcommand)]
-enum BrowserAction {
-    /// Connect cairn to Chrome and write the extension for "Load unpacked"
-    Install,
-    /// Disconnect cairn from Chrome
-    Uninstall,
-    /// Show which browsers are connected, and to which library
-    Status,
 }
 
 #[derive(Subcommand)]
@@ -167,11 +152,6 @@ fn main() -> Result<()> {
             tui::browse(&config, library, store, initial.as_deref())
         }
         Some(Command::Libraries) => cmd_libraries(&config, &library),
-        Some(Command::Browser { action }) => match action {
-            BrowserAction::Install => browser::install(&library),
-            BrowserAction::Uninstall => browser::uninstall(),
-            BrowserAction::Status => browser::status(),
-        },
         Some(Command::Migrate { source, merge }) => cmd_migrate(&library, &source, merge),
         Some(command) => {
             let mut store = open_store(&library)?;
@@ -206,7 +186,7 @@ fn main() -> Result<()> {
                     );
                     Ok(())
                 }
-                Command::Libraries | Command::Migrate { .. } | Command::Browser { .. } => {
+                Command::Libraries | Command::Migrate { .. } => {
                     unreachable!()
                 }
             }
