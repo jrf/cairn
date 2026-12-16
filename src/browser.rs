@@ -1,6 +1,5 @@
 //! The native-messaging host behind the browser extension in `extension/`.
-//! Connecting browsers to it (host manifests, the unpacked extension, the
-//! Firefox manifest) is done by `scripts/browser-extension.sh`, not here.
+//! Connecting browsers to it is [`crate::browser_setup`].
 //!
 //! The browser starts `cairn` for each message the extension sends, passing
 //! the extension's identity as arguments, and speaks a tiny protocol on
@@ -25,10 +24,12 @@ use crate::fetch;
 use crate::model::Bookmark;
 use crate::urls;
 
+/// Native-messaging host name; must match `HOST` in `extension/cairn.js`.
+pub const HOST_NAME: &str = "com.cairn.bookmarks";
+
 /// The extension's ID in Firefox, which passes it when it starts cairn.
-/// Set in the Firefox manifest by `scripts/browser-extension.sh`, whose
-/// `check` confirms the two agree.
-const FIREFOX_EXTENSION_ID: &str = "cairn-bookmarks@local";
+/// Set in Firefox's manifest by [`crate::browser_setup`].
+pub const FIREFOX_EXTENSION_ID: &str = "cairn-bookmarks@local";
 
 /// Chrome refuses replies over 1 MB; stay well under it.
 const MAX_REPLY_BYTES: usize = 1024 * 1024;

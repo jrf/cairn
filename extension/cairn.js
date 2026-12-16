@@ -22,7 +22,7 @@ export async function ask(request) {
 function explain(error) {
   const message = String((error && error.message) || error);
   if (/not found|not exist|forbidden/i.test(message)) {
-    return "cairn is not connected to this browser. In the cairn repo, run `just browser`, then try again.";
+    return "cairn is not connected to this browser. Run `cairn browser install` in a terminal, then try again.";
   }
   if (/exited|disconnected/i.test(message)) {
     return "cairn stopped unexpectedly. Check that `cairn` runs in a terminal.";

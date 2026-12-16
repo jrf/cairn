@@ -15,7 +15,6 @@ run *args:
 check:
     cargo clippy
     cargo fmt --check
-    @scripts/browser-extension.sh check
 
 fmt:
     cargo fmt
@@ -29,33 +28,24 @@ install: release
     @echo "Installed → ~/.local/bin/cairn"
 
 # --- Browser extension ---
-# Installing is scripts/browser-extension.sh; cairn only answers the
-# extension's messages. web-ext is Mozilla's tool; npx fetches it on first use.
+# Connecting browsers is `cairn browser install|status|uninstall`; these
+# recipes package and sign the extension. web-ext is Mozilla's tool; npx
+# fetches it on first use.
 
 ext_out := "target/extension"
 web_ext := "npx --yes web-ext@8"
-ext_sh := "scripts/browser-extension.sh"
 
-# Connect installed browsers to cairn (optionally a library name or path)
+# Install cairn, then connect installed browsers to a library (default: the current one)
 browser library="": install
-    {{ext_sh}} install {{library}}
-
-# Which browsers are connected, and to which library
-browser-status:
-    @{{ext_sh}} status
-
-# Disconnect cairn from every browser
-browser-uninstall:
-    @{{ext_sh}} uninstall
+    ~/.local/bin/cairn {{ if library != "" { "--library " + quote(library) } else { "" } }} browser install
 
 # Write the Chrome and Firefox extensions to target/extension/
-ext-export:
+ext-export: build
     @rm -rf {{ext_out}}/chrome {{ext_out}}/firefox
-    @{{ext_sh}} export {{ext_out}}
+    @target/debug/cairn browser export {{ext_out}} >/dev/null
 
-# Check the extension: IDs agree, and Mozilla's linter passes
+# Check the Firefox extension with Mozilla's linter
 ext-lint: ext-export
-    @{{ext_sh}} check
     {{web_ext}} lint --source-dir {{ext_out}}/firefox --self-hosted
 
 # Zip both extensions (Chrome Web Store / Edge Add-ons zip, unsigned Firefox .xpi)

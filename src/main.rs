@@ -1,4 +1,5 @@
 mod browser;
+mod browser_setup;
 mod capture;
 mod config;
 mod db;
@@ -104,6 +105,28 @@ enum Command {
         /// Destination file (must not exist)
         dest: PathBuf,
     },
+    /// Connect the browser extension (save the current tab from the toolbar)
+    Browser {
+        #[command(subcommand)]
+        action: BrowserAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrowserAction {
+    /// Connect installed browsers to this library and write the extension
+    /// for "Load unpacked"
+    Install,
+    /// Disconnect cairn from every browser
+    Uninstall,
+    /// Show which browsers are connected, and to which library
+    Status,
+    /// Write the extension's files (chrome/ and firefox/) to a directory,
+    /// for packaging or signing; connects no browser
+    Export {
+        /// Destination directory (created if missing)
+        dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -152,6 +175,12 @@ fn main() -> Result<()> {
             tui::browse(&config, library, store, initial.as_deref())
         }
         Some(Command::Libraries) => cmd_libraries(&config, &library),
+        Some(Command::Browser { action }) => match action {
+            BrowserAction::Install => browser_setup::install(&library),
+            BrowserAction::Uninstall => browser_setup::uninstall(),
+            BrowserAction::Status => browser_setup::status(),
+            BrowserAction::Export { dir } => browser_setup::export(&dir),
+        },
         Some(Command::Migrate { source, merge }) => cmd_migrate(&library, &source, merge),
         Some(command) => {
             let mut store = open_store(&library)?;
@@ -186,7 +215,7 @@ fn main() -> Result<()> {
                     );
                     Ok(())
                 }
-                Command::Libraries | Command::Migrate { .. } => {
+                Command::Libraries | Command::Migrate { .. } | Command::Browser { .. } => {
                     unreachable!()
                 }
             }
