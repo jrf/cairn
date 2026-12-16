@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>cairn</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon32.png" alt="" width="16" height="16">
+    <span id="status" role="status">Saving…</span>
+    <a id="open-search" href="search.html" title="Search your bookmarks">Search</a>
+  </header>
+
+  <main id="details" hidden>
+    <label for="title">Title</label>
+    <input id="title" type="text" spellcheck="false">
+
+    <label for="tag-input">Tags</label>
+    <div id="tag-box">
+      <span id="tags"></span>
+      <input id="tag-input" type="text" autocomplete="off" spellcheck="false"
+             placeholder="add tag…" list="tag-options">
+    </div>
+    <datalist id="tag-options"></datalist>
+    <div id="suggestions"></div>
+
+    <footer>
+      <button id="remove" type="button" class="quiet">Move to trash</button>
+      <span id="saved-hint"></span>
+      <button id="done" type="button">Done</button>
+    </footer>
+  </main>
+
+  <p id="problem" hidden></p>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

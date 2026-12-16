@@ -48,6 +48,9 @@ cairn restore <slug>                   # restore bookmark from the trash
 cairn trash list                       # show trashed bookmarks
 cairn trash empty                      # permanently delete the trash
 cairn migrate ~/Bookmarks              # copy an old folder library into the database
+cairn browser install                  # connect the Chrome extension (see below)
+cairn browser status                   # which browsers are connected, to which library
+cairn browser uninstall                # disconnect it again
 ```
 
 Adding a valid HTTP(S) URL saves it before attempting a network request. If metadata fetching fails, the bookmark remains saved and can be
@@ -62,6 +65,38 @@ line (`-` reads stdin). Folder names become tags (browser containers such as
 Imports are offline by default; pass `--fetch` to also fetch metadata and article
 text, or `--dry-run` to preview. Duplicates — within the file or against the
 library — are skipped, so re-running an import is safe.
+
+## Chrome extension
+
+The extension in [`extension/`](extension/) saves the current tab from
+Chrome's toolbar. It reads the page in the browser, where you are already
+logged in, so pages behind a login or SSO get their real title,
+description, and text. `cairn add` can't fetch those.
+
+Set it up once:
+
+```
+cairn browser install
+```
+
+This writes the extension to `~/.local/share/cairn/chrome-extension` and
+tells Chrome, plus Edge or other Chrome-based browsers that are installed,
+how to start cairn. Then in `chrome://extensions`, turn on **Developer mode**
+and click **Load unpacked** on that folder.
+
+- **Click the toolbar icon** (or press ⌘⇧S) to save the page. The popup
+  opens already saved and lets you change the title, add tags (with
+  suggestions from your library), or move the bookmark to the trash.
+  Edits are saved when the popup closes.
+- **⌘⇧Y** saves without opening the popup.
+- A **✓ on the icon** means the current page is already in cairn.
+
+Chrome starts `cairn` only for each save or lookup (native messaging):
+nothing runs in the background, and an open TUI shows new bookmarks
+within a second. The extension uses whichever library was active when you
+ran `cairn browser install`; run it again with `-L` to switch. After
+upgrading cairn, run `cairn browser install` again and click reload on the
+extension's card.
 
 Search combines fuzzy matching over visible metadata with FTS5 matches across
 title, description, authors, site, tags, URL, and extracted article text.
@@ -87,7 +122,8 @@ title, description, authors, site, tags, URL, and extracted article text.
 | `I`      | Reindex library                       |
 | `V`      | Validate library (read-only)           |
 | `t`      | Browse tags                           |
-| `L`      | Switch library                        |
+| `w`      | Switch library                        |
+| `L`      | Cycle layout: full, wide, tall        |
 | `T`      | Switch theme                          |
 | `c`      | Clear search and tag filter           |
 | `?`      | Help                                  |
@@ -147,6 +183,7 @@ editor = "hx"               # defaults to $EDITOR
 browser = "open"            # defaults to $CAIRN_BROWSER or "open"
 theme = "~/.config/themes/tokyo-night-moon.toml"
 theme_catalog = "~/.config/themes/catalog.toml"
+layout = "full"             # full (default), wide, tall, auto
 ```
 
 ### Multiple libraries
@@ -162,7 +199,7 @@ personal = "~/.local/share/cairn/bookmarks.db"
 work = "~/.local/share/cairn/work.db"
 ```
 
-Press `L` in the TUI to switch libraries, or pass `--library`/`-L` with a name
+Press `w` in the TUI to switch libraries, or pass `--library`/`-L` with a name
 or a `.db` path to any command. Selection order: `--library` >
 `$CAIRN_LIBRARY` > `library` in config > `$XDG_DATA_HOME/cairn/bookmarks.db`
 (`~/.local/share/cairn/bookmarks.db` when `XDG_DATA_HOME` is unset); `$CAIRN_LIBRARY` and

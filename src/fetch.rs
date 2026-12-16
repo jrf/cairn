@@ -128,7 +128,7 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn split_authors(raw: &str) -> Vec<String> {
+pub(crate) fn split_authors(raw: &str) -> Vec<String> {
     let separators = [';', ','];
     let mut parts: Vec<String> = if raw.contains(';') {
         raw.split(';').map(|s| s.trim().to_string()).collect()
@@ -144,7 +144,7 @@ fn split_authors(raw: &str) -> Vec<String> {
     parts
 }
 
-fn extract_year(s: &str) -> Option<u16> {
+pub(crate) fn extract_year(s: &str) -> Option<u16> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i + 4 <= bytes.len() {

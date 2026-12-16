@@ -8,8 +8,6 @@ use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use crossterm::style::ResetColor;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -287,17 +285,49 @@ impl TagPopup {
 struct ThemePopup {
     names: Vec<String>,
     paths: Vec<String>,
+    filter: String,
+    /// Indices into `names` that match `filter`, in catalog order.
+    filtered: Vec<usize>,
+    /// Position in `filtered`.
     selected: usize,
+    /// The theme in use when the picker opened, restored on Esc.
+    original: theme::Theme,
 }
 
 impl ThemePopup {
-    fn new(catalog_path: Option<&str>) -> Self {
-        let (names, paths) = theme::catalog_entries(catalog_path).into_iter().unzip();
+    fn new(catalog_path: Option<&str>, original: theme::Theme) -> Self {
+        let (names, paths): (Vec<String>, Vec<String>) =
+            theme::catalog_entries(catalog_path).into_iter().unzip();
+        let filtered = (0..names.len()).collect();
         Self {
             names,
             paths,
+            filter: String::new(),
+            filtered,
             selected: 0,
+            original,
         }
+    }
+
+    /// Keep names containing every typed word ("night moon" finds
+    /// "tokyo night moon"), ignoring case.
+    fn rebuild(&mut self) {
+        let terms: Vec<String> = self
+            .filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        self.filtered = self
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| {
+                let name = name.to_lowercase();
+                terms.iter().all(|term| name.contains(term))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.selected = 0;
     }
 
     fn move_up(&mut self) {
@@ -305,15 +335,29 @@ impl ThemePopup {
     }
 
     fn move_down(&mut self) {
-        if !self.names.is_empty() {
-            self.selected = (self.selected + 1).min(self.names.len() - 1);
+        if !self.filtered.is_empty() {
+            self.selected = (self.selected + 1).min(self.filtered.len() - 1);
         }
     }
 
     fn selected_path(&self) -> Option<&str> {
-        self.paths.get(self.selected).map(String::as_str)
+        let index = *self.filtered.get(self.selected)?;
+        self.paths.get(index).map(String::as_str)
+    }
+
+    /// Width that fits the longest name, the prefix and the hint line.
+    fn content_width(&self) -> u16 {
+        let longest = self
+            .names
+            .iter()
+            .map(|n| n.chars().count())
+            .max()
+            .unwrap_or(0);
+        (longest + 3).max(THEME_HINT.chars().count()) as u16 + 1
     }
 }
+
+const THEME_HINT: &str = " ↑↓ preview  enter select  esc cancel";
 
 struct LibraryPopup {
     libraries: Vec<Library>,
@@ -353,11 +397,14 @@ impl LibraryPopup {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum LayoutMode {
     Wide,
     Tall,
     Auto,
+    /// The list alone, full width, without the preview pane. The default,
+    /// as in grimoire.
+    Full,
 }
 
 impl LayoutMode {
@@ -365,7 +412,33 @@ impl LayoutMode {
         match s {
             Some("wide") => Self::Wide,
             Some("tall") => Self::Tall,
-            _ => Self::Auto,
+            Some("auto") => Self::Auto,
+            Some("full" | "list") | None => Self::Full,
+            Some(_) => Self::Full,
+        }
+    }
+
+    /// The `L` key: full → wide → tall → full. Auto first becomes the
+    /// layout it currently shows, so the first press always changes it.
+    fn next(self, width: u16, height: u16) -> Self {
+        let current = match self.resolve(width, height) {
+            ResolvedLayout::Wide => Self::Wide,
+            ResolvedLayout::Tall => Self::Tall,
+            ResolvedLayout::Full => Self::Full,
+        };
+        match current {
+            Self::Wide => Self::Tall,
+            Self::Tall => Self::Full,
+            Self::Full | Self::Auto => Self::Wide,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Wide => "wide",
+            Self::Tall => "tall",
+            Self::Auto => "auto",
+            Self::Full => "full",
         }
     }
 
@@ -373,6 +446,7 @@ impl LayoutMode {
         match self {
             Self::Wide => ResolvedLayout::Wide,
             Self::Tall => ResolvedLayout::Tall,
+            Self::Full => ResolvedLayout::Full,
             Self::Auto => {
                 if width as u32 >= height as u32 * 2 {
                     ResolvedLayout::Wide
@@ -384,10 +458,11 @@ impl LayoutMode {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum ResolvedLayout {
     Wide,
     Tall,
+    Full,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -722,28 +797,39 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
                 continue;
             }
 
-            if app.theme_popup.is_some() {
+            if let Some(popup) = app.theme_popup.as_mut() {
+                // Typing filters, so moving uses the arrows (or Ctrl-p/Ctrl-n).
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
                     KeyCode::Esc => {
+                        app.theme = popup.original;
                         app.theme_popup = None;
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        app.theme_popup.as_mut().unwrap().move_up();
-                        if let Some(path) = app.theme_popup.as_ref().unwrap().selected_path() {
-                            app.theme = theme::load_theme(Some(path));
-                        }
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        app.theme_popup.as_mut().unwrap().move_down();
-                        if let Some(path) = app.theme_popup.as_ref().unwrap().selected_path() {
-                            app.theme = theme::load_theme(Some(path));
-                        }
+                        continue;
                     }
                     KeyCode::Enter => {
                         app.theme_popup = None;
+                        continue;
                     }
-                    _ => {}
+                    KeyCode::Up => popup.move_up(),
+                    KeyCode::Char('p') if ctrl => popup.move_up(),
+                    KeyCode::Down => popup.move_down(),
+                    KeyCode::Char('n') if ctrl => popup.move_down(),
+                    KeyCode::Backspace => {
+                        popup.filter.pop();
+                        popup.rebuild();
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        popup.filter.push(c);
+                        popup.rebuild();
+                    }
+                    _ => continue,
                 }
+                // Preview the highlighted theme; with no match, show the
+                // original rather than whatever was last highlighted.
+                app.theme = match popup.selected_path() {
+                    Some(path) => theme::load_theme(Some(path)),
+                    None => popup.original,
+                };
                 continue;
             }
 
@@ -819,12 +905,22 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
                         app.tag_popup =
                             Some(TagPopup::new(&app.all_tags, &app.entries, &app.tag_filter));
                     }
-                    (KeyCode::Char('L'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                    (KeyCode::Char('w'), KeyModifiers::NONE) => {
                         app.action_library_popup();
                     }
+                    (KeyCode::Char('L'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                        let size = terminal.size()?;
+                        app.layout = app.layout.next(size.width, size.height);
+                        app.flash = Some((
+                            format!("Layout: {}", app.layout.label()),
+                            std::time::Instant::now(),
+                        ));
+                    }
                     (KeyCode::Char('T'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
-                        app.theme_popup =
-                            Some(ThemePopup::new(app.config.theme_catalog.as_deref()));
+                        app.theme_popup = Some(ThemePopup::new(
+                            app.config.theme_catalog.as_deref(),
+                            app.theme,
+                        ));
                     }
                     (KeyCode::Char('c'), KeyModifiers::NONE) => {
                         app.filter.clear();
@@ -981,44 +1077,11 @@ impl App {
             self.filtered_indices = tag_filtered;
             self.apply_sort();
         } else {
-            let allowed: std::collections::HashSet<usize> = tag_filtered.iter().copied().collect();
-            let mut ordered: Vec<usize> = Vec::new();
-            let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-
-            if let Ok(ids) = self.store.search(&self.filter) {
-                let by_id: std::collections::HashMap<i64, usize> = self
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| (e.id, i))
-                    .collect();
-                for id in ids {
-                    if let Some(&idx) = by_id.get(&id)
-                        && allowed.contains(&idx)
-                        && seen.insert(idx)
-                    {
-                        ordered.push(idx);
-                    }
-                }
-            }
-
-            let pattern = Pattern::parse(&self.filter, CaseMatching::Ignore, Normalization::Smart);
-            let mut matcher = Matcher::new(Config::DEFAULT);
-            let mut buf = Vec::new();
-
-            let mut scored: Vec<(usize, u32)> = tag_filtered
-                .into_iter()
-                .filter_map(|i| {
-                    let haystack = Utf32Str::new(&self.entries[i].display, &mut buf);
-                    pattern.score(haystack, &mut matcher).map(|s| (i, s))
-                })
-                .collect();
-            scored.sort_by_key(|&(_, s)| std::cmp::Reverse(s));
-            for (idx, _) in scored {
-                if seen.insert(idx) {
-                    ordered.push(idx);
-                }
-            }
+            let fts_ids = self.store.search(&self.filter).unwrap_or_default();
+            let ids: Vec<i64> = self.entries.iter().map(|e| e.id).collect();
+            let displays: Vec<String> = self.entries.iter().map(|e| e.display.clone()).collect();
+            let ordered =
+                crate::search::rank(&self.filter, tag_filtered, &ids, &displays, &fts_ids);
             self.filtered_indices = ordered;
         }
 
@@ -1699,12 +1762,7 @@ fn make_entry(record: Record) -> Entry {
 }
 
 fn entry_display(b: &Bookmark) -> String {
-    let site = b.site.as_deref().unwrap_or("");
-    let parts: Vec<&str> = [site, b.title.as_str(), b.url.as_str()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
-    parts.join("  ")
+    crate::search::display_text(b)
 }
 
 fn compute_diffs(old: &Bookmark, new: &Bookmark) -> Vec<FieldDiff> {
@@ -1790,25 +1848,6 @@ fn is_importable(input: &str) -> bool {
     trimmed.starts_with("http://") || trimmed.starts_with("https://")
 }
 
-fn picker_rect(area: Rect) -> Rect {
-    let width = if area.width > 4 {
-        (area.width * 3 / 4).max(50).min(area.width - 4)
-    } else {
-        area.width.max(1)
-    };
-    let height = if area.height > 4 {
-        (area.height * 3 / 4).max(6).min(area.height - 2)
-    } else {
-        area.height.max(1)
-    };
-    Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    )
-}
-
 fn draw(f: &mut Frame, app: &mut App) {
     let t = &app.theme;
     let s_text = Style::default().fg(t.text);
@@ -1840,6 +1879,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                 .split(area);
             (chunks[0], Some(chunks[1]))
         }
+        ResolvedLayout::Full => (area, None),
     };
 
     let left_parts = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(left_col);
@@ -1882,7 +1922,6 @@ fn draw(f: &mut Frame, app: &mut App) {
         f.set_cursor_position((cursor_x, search_inner.y));
     }
 
-    let count_str = format!(" {}/{} ", app.filtered_indices.len(), app.entries.len());
     let mode_indicator = if app.add_input.is_some() {
         Span::styled(
             " ADD ",
@@ -1909,15 +1948,44 @@ fn draw(f: &mut Frame, app: &mut App) {
             ),
         }
     };
-    let mode_hint = match app.input_mode {
-        InputMode::Search => " esc browse ",
-        InputMode::Browse => " / search  c clear  q quit ",
-    };
-    let mut bottom_spans = vec![mode_indicator, Span::styled(count_str, s_muted)];
+    // Colours match grimoire's status bar: shown/total counts, then each
+    // key in an accent colour followed by its action in plain text.
+    let mut bottom_spans = vec![
+        mode_indicator,
+        Span::styled(
+            format!(" {}", app.filtered_indices.len()),
+            s_date.add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("/", s_text),
+        Span::styled(
+            app.entries.len().to_string(),
+            s_hl.add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" ", s_text),
+    ];
     if let Some(flash) = app.flash_message() {
         bottom_spans.push(Span::styled(format!(" {} ", flash), s_hl));
+    } else if app.add_input.is_some() {
+        bottom_spans.extend([
+            Span::styled(" enter", s_link.add_modifier(Modifier::BOLD)),
+            Span::styled(" add  ", s_text),
+            Span::styled("esc", s_hl.add_modifier(Modifier::BOLD)),
+            Span::styled(" cancel ", s_text),
+        ]);
+    } else if app.input_mode == InputMode::Search {
+        bottom_spans.extend([
+            Span::styled(" esc", s_hl.add_modifier(Modifier::BOLD)),
+            Span::styled(" browse ", s_text),
+        ]);
     } else {
-        bottom_spans.push(Span::styled(mode_hint, s_muted));
+        bottom_spans.extend([
+            Span::styled(" /", s_link.add_modifier(Modifier::BOLD)),
+            Span::styled(" search  ", s_text),
+            Span::styled("c", s_author.add_modifier(Modifier::BOLD)),
+            Span::styled(" clear  ", s_text),
+            Span::styled("q", s_hl.add_modifier(Modifier::BOLD)),
+            Span::styled(" quit ", s_text),
+        ]);
     }
     let bottom_left = Line::from(bottom_spans);
 
@@ -2105,7 +2173,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         .split(inner);
 
         let filter_line = if popup.filter.is_empty() {
-            Line::from(Span::styled(" type to filter...", s_muted))
+            Line::from(Span::styled(" type to filter...", s_dim))
         } else {
             Line::from(vec![
                 Span::styled(" > ", s_author),
@@ -2132,16 +2200,16 @@ fn draw(f: &mut Frame, app: &mut App) {
                         .bg(t.selection)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    s_dim
+                    s_text
                 };
                 let count = popup.count_for(tag);
                 let count_str = format!("{} ", count);
                 let label = format!("{}{}", prefix, tag);
                 let pad = inner_width.saturating_sub(label.len() + count_str.len());
                 let count_style = if is_selected {
-                    Style::default().fg(t.text_dim).bg(t.selection)
+                    Style::default().fg(t.text).bg(t.selection)
                 } else {
-                    s_muted
+                    s_dim
                 };
                 Line::from(vec![
                     Span::styled(label, style),
@@ -2152,13 +2220,23 @@ fn draw(f: &mut Frame, app: &mut App) {
             .collect();
         f.render_widget(Paragraph::new(lines), popup_chunks[1]);
 
-        let hint = Line::from(Span::styled(" enter select  esc cancel", s_muted));
+        let hint = Line::from(Span::styled(" enter select  esc cancel", s_dim));
         f.render_widget(Paragraph::new(hint), popup_chunks[2]);
     }
 
     if let Some(ref popup) = app.theme_popup {
         let area = f.area();
-        let popup_area = picker_rect(area);
+        // Sized to the catalog (not the current matches), so the box keeps
+        // its size while you type.
+        let rows = popup.names.len().max(1) as u16;
+        let height = (rows + 4).min(area.height.saturating_sub(2)).max(5);
+        let width = (popup.content_width() + 2).min(area.width.saturating_sub(4));
+        let popup_area = Rect::new(
+            area.x + area.width.saturating_sub(width) / 2,
+            area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        );
 
         f.render_widget(Clear, popup_area);
 
@@ -2171,15 +2249,30 @@ fn draw(f: &mut Frame, app: &mut App) {
         let inner = block.inner(popup_area);
         f.render_widget(block, popup_area);
 
-        let popup_chunks =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+        let popup_chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
 
-        let max_visible = usize::from(popup_chunks[0].height).max(1);
+        let filter_line = if popup.filter.is_empty() {
+            Line::from(Span::styled(" type to filter...", s_dim))
+        } else {
+            Line::from(vec![
+                Span::styled(" > ", s_author),
+                Span::styled(&popup.filter, s_text),
+            ])
+        };
+        f.render_widget(Paragraph::new(filter_line), popup_chunks[0]);
+
+        let max_visible = usize::from(popup_chunks[1].height).max(1);
         let scroll = popup.selected.saturating_sub(max_visible.saturating_sub(1));
 
-        let lines: Vec<Line> = popup
-            .names
+        let mut lines: Vec<Line> = popup
+            .filtered
             .iter()
+            .map(|&i| &popup.names[i])
             .enumerate()
             .skip(scroll)
             .take(max_visible)
@@ -2192,18 +2285,18 @@ fn draw(f: &mut Frame, app: &mut App) {
                         .bg(t.selection)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    s_dim
+                    s_text
                 };
                 Line::from(Span::styled(format!("{}{}", prefix, name), style))
             })
             .collect();
-        f.render_widget(Paragraph::new(lines), popup_chunks[0]);
+        if lines.is_empty() {
+            lines.push(Line::from(Span::styled("   no matching theme", s_dim)));
+        }
+        f.render_widget(Paragraph::new(lines), popup_chunks[1]);
 
-        let hint = Line::from(Span::styled(
-            " j/k preview  enter select  esc cancel",
-            s_muted,
-        ));
-        f.render_widget(Paragraph::new(hint), popup_chunks[1]);
+        let hint = Line::from(Span::styled(THEME_HINT, s_dim));
+        f.render_widget(Paragraph::new(hint), popup_chunks[2]);
     }
 
     if let Some(ref popup) = app.library_popup {
@@ -2252,10 +2345,10 @@ fn draw(f: &mut Frame, app: &mut App) {
                     let sel = Style::default().bg(t.selection);
                     (
                         sel.fg(t.text).add_modifier(Modifier::BOLD),
-                        sel.fg(t.text_muted),
+                        sel.fg(t.text_dim),
                     )
                 } else {
-                    (s_dim, s_muted)
+                    (s_text, s_dim)
                 };
                 Line::from(vec![
                     Span::styled(
@@ -2274,7 +2367,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             .collect();
         f.render_widget(Paragraph::new(lines), popup_chunks[0]);
 
-        let hint = Line::from(Span::styled(" enter switch  esc cancel", s_muted));
+        let hint = Line::from(Span::styled(" enter switch  esc cancel", s_dim));
         f.render_widget(Paragraph::new(hint), popup_chunks[1]);
     }
 
@@ -2442,8 +2535,9 @@ fn draw(f: &mut Frame, app: &mut App) {
             ("V", "Validate library (read-only)"),
             ("c", "Clear search and tag filter"),
             ("t", "Browse tags"),
-            ("L", "Switch library"),
+            ("w", "Switch library"),
             ("T", "Switch theme"),
+            ("L", "Cycle layout (full/wide/tall)"),
             ("?", "Show this help"),
             ("q / esc", "Quit"),
             ("", ""),
@@ -2496,7 +2590,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             .collect();
         f.render_widget(Paragraph::new(lines), popup_chunks[0]);
 
-        let hint = Line::from(Span::styled(" press any key to close", s_muted));
+        let hint = Line::from(Span::styled(" press any key to close", s_dim));
         f.render_widget(Paragraph::new(hint), popup_chunks[1]);
     }
 
@@ -2525,7 +2619,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             Line::from(""),
             Line::from(Span::styled(format!(" {}", title_line), s_text)),
             Line::from(""),
-            Line::from(Span::styled(" [y] move   [n/esc] cancel", s_muted)),
+            Line::from(Span::styled(" [y] move   [n/esc] cancel", s_dim)),
         ];
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -2570,7 +2664,7 @@ fn draw_preview(f: &mut Frame, app: &App, area: ratatui::layout::Rect, s: &Style
             }
             if let Some(year) = b.year {
                 if b.site.is_some() {
-                    parts.push(Span::styled(" · ", s_muted));
+                    parts.push(Span::styled(" · ", s_dim));
                 }
                 parts.push(Span::styled(year.to_string(), s_date));
             }
@@ -2589,21 +2683,21 @@ fn draw_preview(f: &mut Frame, app: &App, area: ratatui::layout::Rect, s: &Style
         if let Some(ref added) = b.added {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
-                Span::styled("added ", s_muted),
+                Span::styled("added ", s_dim),
                 Span::styled(added.as_str(), s_date),
             ]));
         }
 
         if !b.tags.is_empty() {
             lines.push(Line::from(vec![
-                Span::styled("tags  ", s_muted),
+                Span::styled("tags  ", s_dim),
                 Span::styled(b.tags.join(", "), s_hl),
             ]));
         }
 
         if let Some(ref desc) = b.description {
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(desc.as_str(), s_dim)));
+            lines.push(Line::from(Span::styled(desc.as_str(), s_text)));
         }
 
         f.render_widget(
@@ -3028,13 +3122,13 @@ fn draw_dedup(
     }
     if let Some(ref added) = b.added {
         lines.push(Line::from(vec![
-            Span::styled("added: ", s_muted),
+            Span::styled("added: ", s_dim),
             Span::styled(added.as_str(), s_dim),
         ]));
     }
     if !b.tags.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled("tags: ", s_muted),
+            Span::styled("tags: ", s_dim),
             Span::styled(b.tags.join(", "), s_hl),
         ]));
     }
@@ -3238,5 +3332,86 @@ mod wrap_tests {
         assert_eq!(items_that_fit(&[1, 2, 2, 1], 0, 5), 3);
         assert_eq!(items_that_fit(&[1, 2, 2, 1], 2, 5), 2);
         assert_eq!(items_that_fit(&[3], 0, 2), 1);
+    }
+
+    fn theme_popup(names: &[&str]) -> ThemePopup {
+        ThemePopup {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            paths: names.iter().map(|n| format!("/themes/{n}.toml")).collect(),
+            filter: String::new(),
+            filtered: (0..names.len()).collect(),
+            selected: 0,
+            original: theme::Theme::default(),
+        }
+    }
+
+    #[test]
+    fn theme_filter_matches_every_word_in_any_order() {
+        let mut popup = theme_popup(&[
+            "catppuccin mocha",
+            "tokyo night",
+            "tokyo night moon",
+            "tokyo night storm",
+        ]);
+        popup.filter = "MOON night".into();
+        popup.rebuild();
+        assert_eq!(popup.selected_path(), Some("/themes/tokyo night moon.toml"));
+        assert_eq!(popup.filtered.len(), 1);
+
+        popup.filter = "tokyo".into();
+        popup.rebuild();
+        popup.move_down();
+        popup.move_down();
+        popup.move_down(); // stops at the last match
+        assert_eq!(
+            popup.selected_path(),
+            Some("/themes/tokyo night storm.toml")
+        );
+
+        popup.filter = "zzz".into();
+        popup.rebuild();
+        assert_eq!(popup.selected_path(), None);
+    }
+
+    #[test]
+    fn theme_popup_fits_its_content() {
+        let popup = theme_popup(&["fire", "catppuccin macchiato"]);
+        // Wide enough for the hint line, not the whole terminal.
+        assert_eq!(
+            popup.content_width() as usize,
+            THEME_HINT.chars().count() + 1
+        );
+    }
+
+    #[test]
+    fn layout_defaults_to_full() {
+        assert_eq!(LayoutMode::from_config(None), LayoutMode::Full);
+        assert_eq!(LayoutMode::from_config(Some("unknown")), LayoutMode::Full);
+    }
+
+    #[test]
+    fn layout_config_accepts_full_and_legacy_list() {
+        assert_eq!(LayoutMode::from_config(Some("full")), LayoutMode::Full);
+        assert_eq!(LayoutMode::from_config(Some("list")), LayoutMode::Full);
+        assert_eq!(LayoutMode::from_config(Some("wide")), LayoutMode::Wide);
+        assert_eq!(LayoutMode::from_config(Some("tall")), LayoutMode::Tall);
+        assert_eq!(LayoutMode::from_config(Some("auto")), LayoutMode::Auto);
+    }
+
+    #[test]
+    fn layout_cycle_wraps_after_three_visible_modes() {
+        let full = LayoutMode::Full;
+        let wide = full.next(120, 40);
+        let tall = wide.next(120, 40);
+        assert_eq!(wide, LayoutMode::Wide);
+        assert_eq!(tall, LayoutMode::Tall);
+        assert_eq!(tall.next(120, 40), full);
+        assert_eq!(full.resolve(120, 40), ResolvedLayout::Full);
+    }
+
+    #[test]
+    fn auto_advances_from_its_resolved_layout() {
+        assert_eq!(LayoutMode::Auto.next(120, 40), LayoutMode::Tall);
+        assert_eq!(LayoutMode::Auto.next(80, 50), LayoutMode::Full);
     }
 }

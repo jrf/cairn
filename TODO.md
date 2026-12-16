@@ -19,6 +19,7 @@
 
 ## Done
 
+- [x] Chrome extension: save the current tab with tags, ✓ badge for saved pages, `cairn browser install` #feature
 - [x] `cairn import` from browser HTML exports and URL lists #feature
 - [x] Full-text search over metadata and article.txt with startup reconciliation #improvement
 - [x] Recoverable bookmark removal (TUI `D`, `cairn rm`, and `cairn restore`) #feature

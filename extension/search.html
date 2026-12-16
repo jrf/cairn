@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Search cairn</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body class="search">
+  <header>
+    <img src="icons/icon32.png" alt="" width="16" height="16">
+    <span>Search cairn</span>
+    <span id="count"></span>
+  </header>
+
+  <input id="query" type="search" autocomplete="off" spellcheck="false"
+         placeholder="words, or #tag to narrow…" aria-label="Search cairn"
+         aria-controls="results">
+  <ol id="results" role="listbox" aria-label="Bookmarks"></ol>
+  <p id="empty" hidden></p>
+  <p id="problem" hidden></p>
+
+  <footer class="keys">
+    <span><kbd>↑</kbd><kbd>↓</kbd> move</span>
+    <span><kbd>enter</kbd> open</span>
+    <span><kbd>⌘</kbd><kbd>enter</kbd> new tab</span>
+  </footer>
+  <script type="module" src="search.js"></script>
+</body>
+</html>

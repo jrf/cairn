@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "cairn",
+  "description": "Save pages to your cairn bookmark library, and search it from the address bar.",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoH4mIGOwu3hsHurzPc5fIR+WL99WREnzEYTd6YvnD6B92BXtEUYU3ZNrW5djuZeTYJX/nVihLm1Cba+cn8MOwPXoBvk2K/6wyPa3CLyJNyFvmUMI5dwYf48chilnBWoblISDDyk1HTd6qLcfWPqV+umIZ1w1+PmUa1ZNlVf73Y/MZp62ChTskn3mj533/Pawmvvkqhp3zOIPb054pP7M6mWvoss/STk+X6BiR9tZov6eeVMJltEXOiStWPqQ5JzfVK8vr0TiFCkQjew2MHqZnA05nel9WADCXvyZCOIxAChZ5xf5Qz0eahlHaJf4IWX0E1RnzGRv7MrLgF3HuAwNSwIDAQAB",
+  "minimum_chrome_version": "127",
+  "permissions": ["activeTab", "nativeMessaging", "scripting", "tabs"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "omnibox": { "keyword": "c" },
+  "action": {
+    "default_title": "Save to cairn",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": { "default": "Ctrl+Shift+S", "mac": "Command+Shift+S" },
+      "description": "Open the cairn popup"
+    },
+    "quick-save": {
+      "suggested_key": { "default": "Ctrl+Shift+Y", "mac": "Command+Shift+Y" },
+      "description": "Save the current page without opening the popup"
+    },
+    "search": {
+      "description": "Search cairn"
+    }
+  }
+}

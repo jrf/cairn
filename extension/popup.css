@@ -1,0 +1,265 @@
+/* Tokyo Night Moon, matching cairn's default theme. */
+:root {
+  --bg: #222436;
+  --bg-raised: #2f334d;
+  --border: #3b4261;
+  --text: #c8d3f5;
+  --dim: #828bb8;
+  --accent: #82aaff;
+  --tag: #c099ff;
+  --ok: #4fd6be;
+  --bad: #ff757f;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  width: 360px;
+  margin: 0;
+  padding: 12px 14px 14px;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+#status.ok { color: var(--ok); }
+#status.bad { color: var(--bad); }
+
+label {
+  display: block;
+  margin: 12px 0 4px;
+  color: var(--dim);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+input[type="text"] {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-raised);
+  color: var(--text);
+  font: inherit;
+}
+
+input[type="text"]:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+
+#tag-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-raised);
+}
+
+#tag-box:focus-within { border-color: var(--accent); }
+
+#tags { display: contents; }
+
+#tag-box input[type="text"] {
+  flex: 1;
+  min-width: 90px;
+  border: none;
+  padding: 2px 4px;
+  outline: none;
+}
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 4px 1px 7px;
+  border-radius: 10px;
+  background: var(--border);
+  color: var(--tag);
+}
+
+.tag button {
+  border: none;
+  background: none;
+  color: var(--dim);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.tag button:hover { color: var(--bad); }
+
+#suggestions { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
+
+#suggestions button {
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: none;
+  color: var(--dim);
+  padding: 1px 7px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+
+#suggestions button:hover { color: var(--tag); border-color: var(--tag); }
+
+footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+#saved-hint { flex: 1; color: var(--dim); font-size: 12px; }
+
+button { font: inherit; }
+
+#done {
+  padding: 5px 14px;
+  border: none;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--bg);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.quiet {
+  border: none;
+  background: none;
+  color: var(--dim);
+  cursor: pointer;
+  padding: 5px 0;
+}
+
+.quiet:hover { color: var(--bad); }
+
+#problem {
+  margin: 10px 0 0;
+  color: var(--bad);
+  white-space: pre-wrap;
+}
+
+#problem code {
+  color: var(--text);
+  background: var(--bg-raised);
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+/* --- Save popup: link to search --- */
+
+#status { flex: 1; }
+
+#open-search {
+  color: var(--dim);
+  font-weight: normal;
+  font-size: 12px;
+  text-decoration: none;
+}
+
+#open-search:hover { color: var(--accent); }
+
+/* --- Search page --- */
+
+body.search { width: 480px; padding-bottom: 8px; }
+
+body.search header { margin-bottom: 8px; }
+
+body.search header span:nth-child(2) { flex: 1; }
+
+#count { color: var(--dim); font-weight: normal; font-size: 12px; }
+
+#query {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--bg-raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  outline: none;
+}
+
+#results {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+#results li {
+  padding: 6px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+#results li.selected { background: var(--bg-raised); }
+
+.hit-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#results li.selected .hit-title { color: var(--accent); }
+
+.hit-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin-top: 1px;
+  color: var(--dim);
+  font-size: 12px;
+}
+
+.hit-tag {
+  border: none;
+  background: none;
+  padding: 0;
+  color: var(--tag);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.hit-tag::before { content: "#"; opacity: 0.6; }
+
+.hit-tag:hover { text-decoration: underline; }
+
+#empty { color: var(--dim); margin: 14px 2px 6px; }
+
+.keys {
+  display: flex;
+  gap: 14px;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+  color: var(--dim);
+  font-size: 11px;
+}
+
+kbd {
+  font: inherit;
+  padding: 0 4px;
+  margin-right: 2px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+}
+
+/* Opened in a tab (from the address bar): centre it on the page. */
+body.search.in-tab { width: auto; max-width: 640px; margin: 40px auto; }
+
+body.search.in-tab #results { max-height: none; }

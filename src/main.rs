@@ -1,3 +1,4 @@
+mod browser;
 mod capture;
 mod config;
 mod db;
@@ -6,6 +7,7 @@ mod import;
 mod metadata;
 mod migrate;
 mod model;
+mod search;
 mod theme;
 mod tui;
 mod urls;
@@ -102,6 +104,21 @@ enum Command {
         /// Destination file (must not exist)
         dest: PathBuf,
     },
+    /// Connect the Chrome extension (save the current tab from the toolbar)
+    Browser {
+        #[command(subcommand)]
+        action: BrowserAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrowserAction {
+    /// Connect cairn to Chrome and write the extension for "Load unpacked"
+    Install,
+    /// Disconnect cairn from Chrome
+    Uninstall,
+    /// Show which browsers are connected, and to which library
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -125,6 +142,20 @@ enum TrashAction {
 }
 
 fn main() -> Result<()> {
+    // Chrome starts us as the extension's native-messaging host with the
+    // extension's origin as the only argument (after any wrapper flags).
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(cli_args) = browser::host_invocation_args(&args) {
+        let cli = Cli::try_parse_from(cli_args).unwrap_or_else(|_| Cli {
+            command: None,
+            query: vec![],
+            library: None,
+        });
+        let config = Config::load()?;
+        let library = config.resolve_library(cli.library.as_deref())?;
+        return browser::run_host(&library);
+    }
+
     let cli = Cli::parse();
     let config = Config::load()?;
     let library = config.resolve_library(cli.library.as_deref())?;
@@ -136,6 +167,11 @@ fn main() -> Result<()> {
             tui::browse(&config, library, store, initial.as_deref())
         }
         Some(Command::Libraries) => cmd_libraries(&config, &library),
+        Some(Command::Browser { action }) => match action {
+            BrowserAction::Install => browser::install(&library),
+            BrowserAction::Uninstall => browser::uninstall(),
+            BrowserAction::Status => browser::status(),
+        },
         Some(Command::Migrate { source, merge }) => cmd_migrate(&library, &source, merge),
         Some(command) => {
             let mut store = open_store(&library)?;
@@ -170,7 +206,9 @@ fn main() -> Result<()> {
                     );
                     Ok(())
                 }
-                Command::Libraries | Command::Migrate { .. } => unreachable!(),
+                Command::Libraries | Command::Migrate { .. } | Command::Browser { .. } => {
+                    unreachable!()
+                }
             }
         }
     }
