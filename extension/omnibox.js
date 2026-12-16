@@ -21,7 +21,7 @@ export async function omniboxSuggestions(text) {
   const query = text.trim();
   let description = "Search cairn";
   if (top) description = describeHit(top);
-  else if (query) description = `No bookmarks match <match>${escapeXml(query)}</match>`;
+  else if (query) description = `No bookmarks match ${matched(query)}`;
   return {
     top: top || null,
     description,
@@ -45,15 +45,30 @@ export async function omniboxTarget(text, top) {
   return chrome.runtime.getURL(`search.html?tab&q=${encodeURIComponent(text)}`);
 }
 
+/**
+ * Chrome reads address-bar descriptions as XML with `<match>` and `<dim>`;
+ * Firefox shows them as plain text, tags and all.
+ */
+export const MARKUP = !String(globalThis.location && location.protocol).startsWith("moz-");
+
 /** One row: the title, then site and tags dimmed. */
-export function describeHit(hit) {
+export function describeHit(hit, markup = MARKUP) {
   const extra = [hit.site, ...hit.tags.map((t) => `#${t}`)].filter(Boolean).join("  ");
-  const title = escapeXml(hit.title || hit.url);
-  return extra ? `${title}  <dim>${escapeXml(extra)}</dim>` : title;
+  const title = escapeXml(hit.title || hit.url, markup);
+  if (!extra) return title;
+  const rest = escapeXml(extra, markup);
+  return markup ? `${title}  <dim>${rest}</dim>` : `${title}  —  ${rest}`;
 }
 
-/** The address bar reads descriptions as XML. */
-export function escapeXml(text) {
+/** Wrap `text` as the address bar highlights a match. */
+export function matched(text, markup = MARKUP) {
+  const safe = escapeXml(text, markup);
+  return markup ? `<match>${safe}</match>` : `“${safe}”`;
+}
+
+/** Chrome reads descriptions as XML; plain text needs no escaping. */
+export function escapeXml(text, markup = MARKUP) {
+  if (!markup) return String(text);
   return String(text).replace(
     /[&<>"']/g,
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[c],

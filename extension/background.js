@@ -65,6 +65,15 @@ chrome.runtime.onMessage.addListener((message) => {
   if (message && message.type === "refresh-badge") {
     refreshBadge(message.tabId, message.url);
   }
+  // Edits made just before the popup closed. The popup may be gone before
+  // cairn answers (Firefox removes it at once), so the worker sends them.
+  if (message && message.type === "save-edits" && message.update) {
+    ask(message.update)
+      .catch(() => {})
+      .finally(() => {
+        if (message.tabId) refreshBadge(message.tabId, message.url);
+      });
+  }
 });
 
 chrome.commands.onCommand.addListener(async (command, tab) => {
@@ -100,7 +109,7 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
     await chrome.action.openPopup(tab ? { windowId: tab.windowId } : {});
   } catch {
     // No focused window to show a popup in: use a tab instead.
-    await chrome.tabs.create({ url: "search.html?tab" });
+    await chrome.tabs.create({ url: chrome.runtime.getURL("search.html?tab") });
   } finally {
     await chrome.action.setPopup({ popup: "popup.html" });
   }

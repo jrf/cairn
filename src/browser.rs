@@ -1,11 +1,14 @@
-//! Chrome integration: the native-messaging host behind the extension in
+//! Browser integration: the native-messaging host behind the extension in
 //! `extension/`, and `cairn browser install|uninstall|status`.
 //!
-//! Chrome starts `cairn` for each message the extension sends, passing the
-//! extension's origin as an argument, and speaks a tiny protocol on stdio:
-//! every message is a 4-byte native-endian length followed by that many
-//! bytes of UTF-8 JSON. cairn answers each request with one reply and exits
-//! when Chrome closes stdin. Nothing listens in the background.
+//! One extension serves Chrome-based browsers and Firefox. Only the manifest
+//! differs: Firefox's is derived from Chrome's by [`firefox_manifest`].
+//!
+//! The browser starts `cairn` for each message the extension sends, passing
+//! the extension's identity as arguments, and speaks a tiny protocol on
+//! stdio: every message is a 4-byte native-endian length followed by that
+//! many bytes of UTF-8 JSON. cairn answers each request with one reply and
+//! exits when the browser closes stdin. Nothing listens in the background.
 //!
 //! The extension reads the page in the browser, where the user is already
 //! logged in, and sends the title and description with the URL. So saving
@@ -32,6 +35,10 @@ pub const HOST_NAME: &str = "com.cairn.bookmarks";
 /// `extension/manifest.json` (a test checks they agree). Chrome only lets
 /// this extension start cairn.
 pub const EXTENSION_ID: &str = "apmffhelebkdeealnkhiaohpdmjkphlo";
+
+/// The extension's ID in Firefox, set in its manifest. Firefox only lets
+/// this extension start cairn.
+pub const FIREFOX_EXTENSION_ID: &str = "cairn-bookmarks@local";
 
 /// Chrome refuses replies over 1 MB; stay well under it.
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
@@ -77,19 +84,30 @@ const EXTENSION_FILES: &[(&str, &[u8])] = &[
     ),
 ];
 
-/// When Chrome starts us as a native-messaging host it passes the calling
-/// extension's origin (`chrome-extension://<id>/`) as an argument, after the
-/// wrapper's `--library` flag. Returns the other arguments, for parsing the
-/// usual options, or `None` for an ordinary command line.
+/// When a browser starts us as a native-messaging host it adds arguments
+/// after the wrapper's `--library` flag: Chrome the calling extension's
+/// origin (`chrome-extension://<id>/`), Firefox the path of our host
+/// manifest followed by the extension's ID. Returns the other arguments, for
+/// parsing the usual options, or `None` for an ordinary command line.
 pub fn host_invocation_args(args: &[String]) -> Option<Vec<String>> {
-    let origin_at = args
+    let rest = args.get(1..).unwrap_or_default();
+    if let Some(at) = rest
         .iter()
-        .skip(1)
-        .position(|arg| arg.starts_with("chrome-extension://"))?
-        + 1;
-    let mut rest = args[..origin_at].to_vec();
-    rest.extend_from_slice(&args[origin_at + 1..]);
-    Some(rest)
+        .position(|arg| arg.starts_with("chrome-extension://"))
+    {
+        let mut out = args[..at + 1].to_vec();
+        out.extend_from_slice(&rest[at + 1..]);
+        return Some(out);
+    }
+    let at = rest.iter().position(|arg| arg == FIREFOX_EXTENSION_ID)?;
+    // The manifest path comes just before the ID.
+    let start = match at.checked_sub(1) {
+        Some(before) if rest[before].ends_with(".json") => before,
+        _ => at,
+    };
+    let mut out = args[..start + 1].to_vec();
+    out.extend_from_slice(&rest[at + 1..]);
+    Some(out)
 }
 
 // --- Protocol -----------------------------------------------------------
@@ -97,9 +115,15 @@ pub fn host_invocation_args(args: &[String]) -> Option<Vec<String>> {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Request {
-    /// Is this URL saved? Used for the toolbar badge.
-    Lookup { url: String },
-    /// Save the page (or return the existing bookmark).
+    /// Is this URL saved? Used for the toolbar badge, and by the popup,
+    /// which also asks for the library's tags to suggest.
+    Lookup {
+        url: String,
+        #[serde(default)]
+        include_tags: bool,
+    },
+    /// Save the page (or return the existing bookmark), with the title and
+    /// tags chosen in the popup.
     Save(PageInfo),
     /// Change title and/or tags from the popup.
     Update {
@@ -199,6 +223,10 @@ struct PageInfo {
     authors: Vec<String>,
     published: Option<String>,
     text: Option<String>,
+    /// Chosen in the popup before saving. Ignored if the page was saved
+    /// already (the popup then edits it with `update`).
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 /// A bookmark as the extension sees it.
@@ -230,13 +258,18 @@ impl From<&Record> for BookmarkView {
 /// Answer one request. Errors become `{"ok": false, "error": "..."}`.
 fn handle(store: &mut Store, request: Request) -> Result<Value> {
     match request {
-        Request::Lookup { url } => {
+        Request::Lookup { url, include_tags } => {
             let found = urls::normalize(&url)
                 .ok()
                 .map(|u| store.find_by_url(&u))
                 .transpose()?
                 .flatten();
-            Ok(json!({ "ok": true, "bookmark": found.as_ref().map(BookmarkView::from) }))
+            let mut reply =
+                json!({ "ok": true, "bookmark": found.as_ref().map(BookmarkView::from) });
+            if include_tags {
+                reply["tags"] = json!(tag_list(store)?);
+            }
+            Ok(reply)
         }
         Request::Save(page) => {
             let (record, created) = save_page(store, page)?;
@@ -300,6 +333,7 @@ fn save_page(store: &mut Store, page: PageInfo) -> Result<(Record, bool)> {
         AddResult::Created(record) => {
             let mut bookmark = record.bookmark.clone();
             capture::merge_missing(&mut bookmark, page_bookmark(&page, &url));
+            bookmark.tags = page.tags.clone();
             let saved = store.update(record.id, record.version, &bookmark)?;
             if let Some(text) = page
                 .text
@@ -425,10 +459,18 @@ pub fn run_host(library: &Library) -> Result<()> {
 
 // --- Install --------------------------------------------------------------
 
-/// A Chrome-based browser: its name, where it looks for native-messaging
-/// host manifests (per user), and how to tell it is installed.
+/// Which extension a browser runs, and how its host manifest names it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Family {
+    Chrome,
+    Firefox,
+}
+
+/// A browser: its name, where it looks for native-messaging host manifests
+/// (per user), and how to tell it is installed.
 struct BrowserDir {
     name: &'static str,
+    family: Family,
     hosts_dir: PathBuf,
     /// macOS app bundle names; on Linux, executable names on `PATH`.
     apps: &'static [&'static str],
@@ -438,6 +480,14 @@ fn browser_dirs() -> Vec<BrowserDir> {
     let home = dirs::home_dir().unwrap_or_default();
     let b = |name, hosts_dir: PathBuf, apps| BrowserDir {
         name,
+        family: Family::Chrome,
+        hosts_dir,
+        apps,
+    };
+    // Firefox, Developer Edition and Nightly share one folder.
+    let firefox = |hosts_dir: PathBuf, apps| BrowserDir {
+        name: "Firefox",
+        family: Family::Firefox,
         hosts_dir,
         apps,
     };
@@ -474,6 +524,14 @@ fn browser_dirs() -> Vec<BrowserDir> {
                 support.join("Arc/User Data/NativeMessagingHosts"),
                 &["Arc.app"],
             ),
+            firefox(
+                support.join("Mozilla/NativeMessagingHosts"),
+                &[
+                    "Firefox.app",
+                    "Firefox Developer Edition.app",
+                    "Firefox Nightly.app",
+                ],
+            ),
         ]
     } else {
         let config = home.join(".config");
@@ -497,6 +555,10 @@ fn browser_dirs() -> Vec<BrowserDir> {
                 "Microsoft Edge",
                 config.join("microsoft-edge/NativeMessagingHosts"),
                 &["microsoft-edge", "microsoft-edge-stable"],
+            ),
+            firefox(
+                home.join(".mozilla/native-messaging-hosts"),
+                &["firefox", "firefox-developer-edition", "firefox-nightly"],
             ),
         ]
     }
@@ -527,20 +589,24 @@ fn installed_browsers() -> Vec<BrowserDir> {
         .collect()
 }
 
-/// Where the unpacked extension is written for "Load unpacked".
-pub fn extension_dir() -> PathBuf {
+/// Where the unpacked extension for `family` is written for loading.
+fn extension_dir(family: Family) -> PathBuf {
     config::default_library_path()
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("chrome-extension")
+        .join(match family {
+            Family::Chrome => "chrome-extension",
+            Family::Firefox => "firefox-extension",
+        })
 }
 
-/// Chrome starts the host without a shell or arguments of our choosing, so
-/// a small wrapper pins the library: the one in use when installing.
+/// The browser starts the host without a shell or arguments of our
+/// choosing, so a small wrapper pins the library: the one in use when
+/// installing.
 fn wrapper_script(cairn: &Path, library: &Path) -> String {
     format!(
-        "#!/bin/sh\n# Started by Chrome for the cairn extension. Written by `cairn browser install`.\nexec {} --library {} \"$@\"\n",
+        "#!/bin/sh\n# Started by the browser for the cairn extension. Written by `cairn browser install`.\nexec {} --library {} \"$@\"\n",
         shell_quote(&cairn.display().to_string()),
         shell_quote(&library.display().to_string()),
     )
@@ -550,14 +616,49 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-fn host_manifest(wrapper: &Path) -> Value {
-    json!({
+fn host_manifest(family: Family, wrapper: &Path) -> Value {
+    let mut manifest = json!({
         "name": HOST_NAME,
         "description": "cairn bookmark manager",
         "path": wrapper.display().to_string(),
         "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],
-    })
+    });
+    match family {
+        Family::Chrome => {
+            manifest["allowed_origins"] = json!([format!("chrome-extension://{EXTENSION_ID}/")]);
+        }
+        Family::Firefox => manifest["allowed_extensions"] = json!([FIREFOX_EXTENSION_ID]),
+    }
+    manifest
+}
+
+/// Firefox's manifest, from Chrome's: Firefox fixes the extension ID with
+/// `browser_specific_settings` rather than a public key, and runs the
+/// background as a script rather than a service worker.
+fn firefox_manifest() -> Result<Value> {
+    let mut manifest: Value = serde_json::from_slice(include_bytes!("../extension/manifest.json"))
+        .context("extension/manifest.json is not valid JSON")?;
+    let fields = manifest
+        .as_object_mut()
+        .context("extension/manifest.json is not an object")?;
+    fields.remove("key");
+    fields.remove("minimum_chrome_version");
+    fields.insert(
+        "background".into(),
+        json!({ "scripts": ["background.js"], "type": "module" }),
+    );
+    fields.insert(
+        "browser_specific_settings".into(),
+        json!({
+            "gecko": {
+                "id": FIREFOX_EXTENSION_ID,
+                "strict_min_version": "128.0",
+                // Everything stays on this computer.
+                "data_collection_permissions": { "required": ["none"] },
+            }
+        }),
+    );
+    Ok(manifest)
 }
 
 pub fn install(library: &Library) -> Result<()> {
@@ -573,45 +674,76 @@ pub fn install(library: &Library) -> Result<()> {
 
     let browsers = installed_browsers();
     if browsers.is_empty() {
-        bail!("No Chrome-based browser found (looked for Chrome, Chromium, Brave, Edge and Arc).");
+        bail!(
+            "No supported browser found (looked for Chrome, Chromium, Brave, Edge, Arc and Firefox)."
+        );
     }
 
-    let ext_dir = extension_dir();
-    write_extension(&ext_dir)?;
+    for family in [Family::Chrome, Family::Firefox] {
+        let here: Vec<&BrowserDir> = browsers.iter().filter(|b| b.family == family).collect();
+        if here.is_empty() {
+            continue;
+        }
+        let ext_dir = extension_dir(family);
+        write_extension(&ext_dir, family)?;
+        let wrapper = ext_dir.join("cairn-host.sh");
+        write_executable(&wrapper, &wrapper_script(&cairn, &library.path))?;
+        let manifest = serde_json::to_string_pretty(&host_manifest(family, &wrapper))? + "\n";
+        for browser in &here {
+            let dir = &browser.hosts_dir;
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("Failed to create {}", dir.display()))?;
+            let path = dir.join(format!("{HOST_NAME}.json"));
+            std::fs::write(&path, &manifest)
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+        }
 
-    let wrapper = ext_dir.join("cairn-host.sh");
-    write_executable(&wrapper, &wrapper_script(&cairn, &library.path))?;
-
-    let manifest = serde_json::to_string_pretty(&host_manifest(&wrapper))? + "\n";
-    for browser in &browsers {
-        let dir = &browser.hosts_dir;
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("Failed to create {}", dir.display()))?;
-        let path = dir.join(format!("{HOST_NAME}.json"));
-        std::fs::write(&path, &manifest)
-            .with_context(|| format!("Failed to write {}", path.display()))?;
+        let names: Vec<&str> = here.iter().map(|b| b.name).collect();
+        println!("Connected cairn to {}.", names.join(", "));
+        println!("  library    {}", config::tilde_path(&library.path));
+        println!("  extension  {}", config::tilde_path(&ext_dir));
+        println!();
+        match family {
+            Family::Chrome => {
+                println!("To add the extension (once):");
+                println!("  1. Open chrome://extensions");
+                println!("  2. Turn on \"Developer mode\" (top right)");
+                println!(
+                    "  3. Click \"Load unpacked\" and choose {}",
+                    config::tilde_path(&ext_dir)
+                );
+                println!();
+                println!("After upgrading cairn, run `cairn browser install` again and click the");
+                println!("reload button on the extension's card in chrome://extensions.");
+            }
+            Family::Firefox => {
+                println!("To add the extension:");
+                println!("  1. Open about:debugging#/runtime/this-firefox");
+                println!(
+                    "  2. Click \"Load Temporary Add-on\" and choose {}/manifest.json",
+                    config::tilde_path(&ext_dir)
+                );
+                println!();
+                println!("Firefox removes temporary add-ons when it quits. To keep it, use");
+                println!("Firefox Developer Edition or Nightly with xpinstall.signatures.required");
+                println!("set to false in about:config, or sign it yourself with `web-ext sign`.");
+            }
+        }
+        println!();
     }
-
-    let names: Vec<&str> = browsers.iter().map(|b| b.name).collect();
-    println!("Connected cairn to {}.", names.join(", "));
-    println!("  library    {}", config::tilde_path(&library.path));
-    println!("  extension  {}", config::tilde_path(&ext_dir));
-    println!();
-    println!("To add the extension (once):");
-    println!("  1. Open chrome://extensions");
-    println!("  2. Turn on \"Developer mode\" (top right)");
-    println!(
-        "  3. Click \"Load unpacked\" and choose {}",
-        config::tilde_path(&ext_dir)
-    );
-    println!();
-    println!("After upgrading cairn, run `cairn browser install` again and click the");
-    println!("reload button on the extension's card in chrome://extensions.");
     Ok(())
 }
 
-fn write_extension(dir: &Path) -> Result<()> {
+fn write_extension(dir: &Path, family: Family) -> Result<()> {
+    let firefox_manifest = match family {
+        Family::Chrome => None,
+        Family::Firefox => Some(serde_json::to_vec_pretty(&firefox_manifest()?)?),
+    };
     for (name, bytes) in EXTENSION_FILES {
+        let bytes = match (&firefox_manifest, *name) {
+            (Some(manifest), "manifest.json") => manifest.as_slice(),
+            _ => bytes,
+        };
         let path = dir.join(name);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -651,8 +783,9 @@ pub fn uninstall() -> Result<()> {
         println!("cairn was not connected to any browser.");
     }
     println!(
-        "Remove the extension itself from chrome://extensions. Its files are in {}.",
-        config::tilde_path(&extension_dir())
+        "Remove the extension itself from chrome://extensions or about:addons. Its files are in {} and {}.",
+        config::tilde_path(&extension_dir(Family::Chrome)),
+        config::tilde_path(&extension_dir(Family::Firefox)),
     );
     Ok(())
 }
@@ -682,7 +815,7 @@ pub fn status() -> Result<()> {
         }
     }
     if !any {
-        println!("Run `cairn browser install` to connect the Chrome extension.");
+        println!("Run `cairn browser install` to connect the browser extension.");
     }
     Ok(())
 }
@@ -841,6 +974,46 @@ mod tests {
         assert!(replies[0]["bookmark"].is_null());
         assert_eq!(replies[2]["bookmark"]["url"], "https://example.com/a");
         assert!(replies[3]["bookmark"].is_null());
+        // The badge doesn't need the tag list; only the popup asks for it.
+        assert!(replies[0].get("tags").is_none());
+    }
+
+    #[test]
+    fn looking_up_saves_nothing_and_save_applies_the_chosen_title_and_tags() {
+        let temp = tempdir().unwrap();
+        let db = temp.path().join("lib.db");
+        let url = "https://example.com/article";
+        let replies = converse(
+            &db,
+            &[
+                json!({ "type": "save", "url": "https://example.com/other", "tags": ["existing"] }),
+                json!({ "type": "lookup", "url": url, "include_tags": true }),
+                json!({ "type": "lookup", "url": url, "include_tags": true }),
+                json!({
+                    "type": "save",
+                    "url": url,
+                    "title": "My own title",
+                    "tags": ["ML & Vision", "reading list", "existing"]
+                }),
+            ],
+        );
+        // Opening the popup twice saved nothing...
+        assert!(replies[1]["bookmark"].is_null());
+        assert!(replies[2]["bookmark"].is_null());
+        // ...but offered the library's tags.
+        assert_eq!(
+            replies[1]["tags"],
+            json!([{ "name": "existing", "count": 1 }])
+        );
+        // Pressing Save stores what was chosen.
+        assert_eq!(replies[3]["created"], true);
+        assert_eq!(replies[3]["bookmark"]["title"], "My own title");
+        assert_eq!(
+            replies[3]["bookmark"]["tags"],
+            json!(["ml-vision", "reading-list", "existing"])
+        );
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.list().unwrap().len(), 2);
     }
 
     #[test]
@@ -1022,13 +1195,70 @@ mod tests {
 
     #[test]
     fn host_manifest_only_allows_our_extension() {
-        let manifest = host_manifest(Path::new("/x/cairn-host.sh"));
+        let manifest = host_manifest(Family::Chrome, Path::new("/x/cairn-host.sh"));
         assert_eq!(manifest["name"], HOST_NAME);
         assert_eq!(manifest["type"], "stdio");
         assert_eq!(
             manifest["allowed_origins"],
             json!([format!("chrome-extension://{EXTENSION_ID}/")])
         );
+        assert!(manifest.get("allowed_extensions").is_none());
+
+        let manifest = host_manifest(Family::Firefox, Path::new("/x/cairn-host.sh"));
+        assert_eq!(manifest["name"], HOST_NAME);
+        assert_eq!(
+            manifest["allowed_extensions"],
+            json!([FIREFOX_EXTENSION_ID])
+        );
+        assert!(manifest.get("allowed_origins").is_none());
+    }
+
+    #[test]
+    fn firefox_invocation_is_recognised() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let manifest = "/Users/me/Library/Application Support/Mozilla/NativeMessagingHosts/com.cairn.bookmarks.json";
+        assert_eq!(
+            host_invocation_args(&args(&[
+                "cairn",
+                "--library",
+                "/x.db",
+                manifest,
+                FIREFOX_EXTENSION_ID
+            ])),
+            Some(args(&["cairn", "--library", "/x.db"]))
+        );
+        // Another extension's ID is not ours.
+        assert_eq!(
+            host_invocation_args(&args(&["cairn", manifest, "other@example.org"])),
+            None
+        );
+    }
+
+    #[test]
+    fn firefox_manifest_is_chromes_with_a_gecko_id() {
+        let chrome: Value =
+            serde_json::from_slice(include_bytes!("../extension/manifest.json")).unwrap();
+        let firefox = firefox_manifest().unwrap();
+        assert_eq!(
+            firefox["browser_specific_settings"]["gecko"]["id"],
+            FIREFOX_EXTENSION_ID
+        );
+        assert!(firefox.get("key").is_none());
+        assert!(firefox.get("minimum_chrome_version").is_none());
+        assert_eq!(firefox["background"]["scripts"], json!(["background.js"]));
+        assert!(firefox["background"].get("service_worker").is_none());
+        for same in [
+            "manifest_version",
+            "name",
+            "version",
+            "permissions",
+            "omnibox",
+            "action",
+            "commands",
+            "icons",
+        ] {
+            assert_eq!(firefox[same], chrome[same], "{same} should match Chrome's");
+        }
     }
 
     #[test]

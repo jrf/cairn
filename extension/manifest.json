@@ -27,7 +27,7 @@
   "commands": {
     "_execute_action": {
       "suggested_key": { "default": "Ctrl+Shift+S", "mac": "Command+Shift+S" },
-      "description": "Open the cairn popup"
+      "description": "Open the cairn popup (save or edit this page)"
     },
     "quick-save": {
       "suggested_key": { "default": "Ctrl+Shift+Y", "mac": "Command+Shift+Y" },

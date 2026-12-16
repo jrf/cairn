@@ -84,10 +84,12 @@ tells Chrome, plus Edge or other Chrome-based browsers that are installed,
 how to start cairn. Then in `chrome://extensions`, turn on **Developer mode**
 and click **Load unpacked** on that folder.
 
-- **Click the toolbar icon** (or press ⌘⇧S) to save the page. The popup
-  opens already saved and lets you change the title, add tags (with
-  suggestions from your library), or move the bookmark to the trash.
-  Edits are saved when the popup closes.
+- **Click the toolbar icon** (or press ⌘⇧S) to open the popup. For a new
+  page you can change the title and add tags (with suggestions from your
+  library), then press **Save** or Enter. Nothing is saved until then: Esc
+  or clicking away leaves the library alone.
+- For a page **already in cairn**, the same popup edits the bookmark or
+  moves it to the trash. Those edits are saved when the popup closes.
 - **⌘⇧Y** saves without opening the popup.
 - A **✓ on the icon** means the current page is already in cairn.
 

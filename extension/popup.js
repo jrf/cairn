@@ -1,6 +1,8 @@
-// The popup: saves the current tab as soon as it opens, then lets you fix
-// the title and tags. Edits are written when the popup closes (Done, Esc,
-// or clicking away), so a single click on the toolbar icon is enough.
+// The popup. For a page not yet in cairn it shows the title and tags to
+// save with, and saves nothing until Save (or Enter); Esc or clicking away
+// leaves the library untouched. For a page already saved it edits the
+// bookmark, and those edits are written when the popup closes (Done, Esc,
+// or clicking away). ⌘⇧Y saves without the popup.
 
 import { ask, describeTab, isSaveable } from "./cairn.js";
 
@@ -8,10 +10,13 @@ const $ = (id) => document.getElementById(id);
 
 const state = {
   tab: null,
+  page: null, // what the tab says about itself, for saving
+  saving: false,
   bookmark: null, // { id, version, title, tags, ... } as cairn returned it
   tags: [],
   allTags: [], // [{ name, count }]
   removed: false,
+  handedOff: false, // edits passed to the background worker on close
   flushing: null,
 };
 
@@ -26,30 +31,45 @@ async function main() {
     return;
   }
 
-  const page = await describeTab(tab);
   let reply;
   try {
-    reply = await ask({ type: "save", ...page });
+    [state.page, reply] = await Promise.all([
+      describeTab(tab),
+      ask({ type: "lookup", url: tab.url, include_tags: true }),
+    ]);
   } catch (error) {
-    setStatus("Not saved", "bad");
+    setStatus("cairn is not available", "bad");
     showProblem(error.message);
     return;
   }
 
-  state.bookmark = reply.bookmark;
-  state.tags = [...reply.bookmark.tags];
   state.allTags = reply.tags || [];
-  setStatus(reply.created ? "Saved to cairn" : "Already in cairn", "ok");
-  $("saved-hint").textContent = reply.created
-    ? ""
-    : `added ${reply.bookmark.added || "earlier"}`;
-  notifyBackground();
-  render();
+  if (reply.bookmark) {
+    showSaved(reply.bookmark);
+  } else {
+    setStatus("Not saved yet");
+    $("done").textContent = "Save";
+    $("remove").hidden = true;
+    $("saved-hint").textContent = "esc cancel";
+    render(state.page.title || tab.title || tab.url);
+  }
 }
 
-function render() {
+/** Switch to editing a saved bookmark. */
+function showSaved(bookmark, verb = "Already in cairn") {
+  state.bookmark = bookmark;
+  state.tags = [...bookmark.tags];
+  setStatus(verb, "ok");
+  $("done").textContent = "Done";
+  $("remove").hidden = false;
+  $("saved-hint").textContent =
+    verb === "Already in cairn" ? `added ${bookmark.added || "earlier"}` : "";
+  render(bookmark.title);
+}
+
+function render(title) {
   $("details").hidden = false;
-  $("title").value = state.bookmark.title;
+  $("title").value = title;
   renderTags();
   $("tag-input").focus();
 }
@@ -157,13 +177,16 @@ $("title").addEventListener("keydown", (event) => {
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     event.preventDefault();
-    finish();
+    // Not saved yet: Esc means "don't save".
+    if (state.bookmark) finish();
+    else window.close();
   }
 });
 
 $("done").addEventListener("click", () => finish());
 
-// Switch this popup to the search page; edits are saved first.
+// Switch this popup to the search page. Edits to a saved bookmark are
+// written first; a page not saved yet stays unsaved.
 $("open-search").addEventListener("click", async (event) => {
   event.preventDefault();
   if (await flush()) location.href = "search.html";
@@ -183,15 +206,73 @@ $("remove").addEventListener("click", async () => {
   }
 });
 
-// Clicking outside the popup closes it without any event we can wait on,
-// so pending edits are sent the moment the popup is hidden.
+// Clicking outside the popup closes it without any event we can wait on.
+// The popup is about to disappear, so hand pending edits to the background
+// worker, which outlives it. Chrome reports "hidden"; Firefox, "pagehide".
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") flush();
+  if (document.visibilityState === "hidden") saveOnClose();
 });
+window.addEventListener("pagehide", saveOnClose);
+
+function saveOnClose() {
+  // Done/Enter are already sending them and close the popup afterwards.
+  if (state.flushing) return;
+  const pending = $("tag-input").value.trim();
+  if (pending) addTag(pending);
+  const update = pendingUpdate();
+  if (!update) return;
+  state.handedOff = true; // the worker sends them; don't send twice
+  chrome.runtime
+    .sendMessage({
+      type: "save-edits",
+      update,
+      tabId: state.tab && state.tab.id,
+      url: state.tab && state.tab.url,
+    })
+    .catch(() => {});
+}
 
 async function finish() {
+  if (!state.bookmark) {
+    await save();
+    return;
+  }
   const ok = await flush();
   if (ok) window.close();
+}
+
+/** Save the page with the title and tags shown. */
+async function save() {
+  if (state.saving || !state.page) return;
+  state.saving = true;
+  const pending = $("tag-input").value.trim();
+  if (pending) addTag(pending);
+  const title = $("title").value.trim();
+  try {
+    const reply = await ask({
+      type: "save",
+      ...state.page,
+      title: title || state.page.title,
+      tags: state.tags,
+    });
+    const chosenTags = [...state.tags];
+    state.bookmark = reply.bookmark;
+    if (!reply.created) {
+      // Saved meanwhile (another window, or ⌘⇧Y): apply what was chosen.
+      state.tags = chosenTags;
+      const update = pendingUpdate();
+      if (update) state.bookmark = (await ask(update)).bookmark;
+    }
+    setStatus("Saved to cairn", "ok");
+    $("details").hidden = true;
+    notifyBackground();
+    setTimeout(() => window.close(), 500);
+  } catch (error) {
+    setStatus("Not saved", "bad");
+    showProblem(error.message);
+  } finally {
+    state.saving = false;
+  }
 }
 
 /** Send title/tag edits, if any. Resolves to false if they failed. */
@@ -220,7 +301,7 @@ function flush() {
 
 function pendingUpdate() {
   const b = state.bookmark;
-  if (!b || state.removed) return null;
+  if (!b || state.removed || state.handedOff) return null;
   const title = $("title").value.trim();
   const sameTitle = !title || title === b.title;
   const sameTags =
