@@ -107,7 +107,6 @@ pub fn parse_html(body: &str) -> Bookmark {
         year,
         tags: vec![],
         added: None,
-        files: vec![],
     }
 }
 

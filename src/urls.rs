@@ -42,7 +42,19 @@ pub fn canonical_key(input: &str) -> Option<String> {
         key.push_str(&encoded);
     }
 
+    // Fragments are normally in-page anchors (`#section`, `#issuecomment-1`)
+    // and are ignored, but single-page apps route through them
+    // (`#/pools`, `#!/inbox`, `#view/Blade/...`), so keep route-like ones.
+    if let Some(fragment) = parsed.fragment().filter(|f| is_route_fragment(f)) {
+        key.push('#');
+        key.push_str(fragment);
+    }
+
     Some(key)
+}
+
+fn is_route_fragment(fragment: &str) -> bool {
+    fragment.starts_with('!') || fragment.contains('/')
 }
 
 fn is_tracking_parameter(name: &str) -> bool {
@@ -63,6 +75,21 @@ mod tests {
         let left = canonical_key("http://www.Example.com/article/?b=2&a=1&utm_source=test#part");
         let right = canonical_key("https://example.com/article?a=1&b=2");
         assert_eq!(left, right);
+    }
+
+    #[test]
+    fn canonical_key_keeps_route_fragments() {
+        let a = canonical_key("https://portal.azure.com/#view/Apps/appId/1");
+        let b = canonical_key("https://portal.azure.com/#view/Apps/appId/2");
+        assert_ne!(a, b);
+        assert_ne!(
+            canonical_key("https://app.example/#/inbox"),
+            canonical_key("https://app.example/#/settings")
+        );
+        assert_eq!(
+            canonical_key("https://github.com/o/r/issues/1#issuecomment-9"),
+            canonical_key("https://github.com/o/r/issues/1")
+        );
     }
 
     #[test]

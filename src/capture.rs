@@ -1,140 +1,147 @@
-use std::path::{Path, PathBuf};
-
 use anyhow::Result;
 use url::Url;
 
+use crate::db::{AddResult, NewBookmark, Record, Store};
 use crate::fetch::{self, FetchResult};
 use crate::metadata;
 use crate::model::Bookmark;
-use crate::storage;
 use crate::urls;
 
-pub enum CaptureResult {
-    Created { dir: PathBuf, bookmark: Bookmark },
-    Existing { dir: PathBuf, bookmark: Bookmark },
-}
-
-pub fn capture_url(library: &Path, input: &str) -> Result<CaptureResult> {
-    std::fs::create_dir_all(library)?;
-    ensure_library_gitignore(library);
-
-    let normalized = urls::normalize(input)?;
-    if let Some(dir) = storage::find_bookmark_by_url(library, &normalized)? {
-        let bookmark = metadata::read_info(&dir)?;
-        return Ok(CaptureResult::Existing { dir, bookmark });
-    }
-
-    let parsed = Url::parse(&normalized)?;
-    let bookmark = Bookmark {
-        url: normalized.clone(),
-        title: normalized,
+/// A minimal bookmark for a URL, before any metadata is fetched.
+pub fn placeholder(normalized_url: &str) -> Result<Bookmark> {
+    let parsed = Url::parse(normalized_url)?;
+    Ok(Bookmark {
+        url: normalized_url.to_string(),
+        title: normalized_url.to_string(),
         description: None,
         authors: vec![],
         site: parsed.host_str().map(str::to_string),
         year: None,
         tags: vec![],
         added: Some(metadata::today()),
-        files: vec![],
-    };
-
-    let dir = storage::create_bookmark_dir(library, &bookmark)?;
-    metadata::write_info(&dir, &bookmark)?;
-    crate::index_bookmark(library, &dir, &bookmark);
-
-    Ok(CaptureResult::Created { dir, bookmark })
+    })
 }
 
-pub fn enrich_saved_bookmark(library: &Path, dir: &Path) -> Result<Bookmark> {
-    enrich_saved_bookmark_with(library, dir, fetch::fetch_url)
+/// Save a URL immediately (before any network access).
+pub fn capture_url(store: &mut Store, input: &str) -> Result<AddResult> {
+    let normalized = urls::normalize(input)?;
+    store.add(NewBookmark::new(placeholder(&normalized)?))
 }
 
-fn enrich_saved_bookmark_with<F>(library: &Path, dir: &Path, fetcher: F) -> Result<Bookmark>
-where
-    F: FnOnce(&str) -> Result<FetchResult>,
-{
-    let current = metadata::read_info(dir)?;
-    let fetched = fetcher(&current.url)?;
-    let mut updated = current.clone();
+/// Fetch metadata for a saved bookmark and merge it in, filling only empty
+/// fields. The fetch happens outside any transaction; the write is
+/// version-checked, so a concurrent edit is never overwritten.
+pub fn enrich_saved_bookmark(store: &mut Store, record: &Record) -> Result<Record> {
+    let fetched = fetch::fetch_url(&record.bookmark.url)?;
+    apply_fetched(store, record, fetched)
+}
 
-    if updated.title.is_empty() || updated.title == updated.url {
-        updated.title = fetched.bookmark.title;
-    }
-    if updated.description.is_none() {
-        updated.description = fetched.bookmark.description;
-    }
-    if updated.authors.is_empty() {
-        updated.authors = fetched.bookmark.authors;
-    }
-    if updated.site.is_none() {
-        updated.site = fetched.bookmark.site;
-    }
-    if updated.year.is_none() {
-        updated.year = fetched.bookmark.year;
-    }
-
+fn apply_fetched(store: &mut Store, record: &Record, fetched: FetchResult) -> Result<Record> {
+    let mut updated = record.bookmark.clone();
+    merge_missing(&mut updated, fetched.bookmark);
+    let saved = store.update(record.id, record.version, &updated)?;
     if let Some(text) = fetch::extract_article(&fetched.html, &updated.url) {
-        std::fs::write(dir.join("article.txt"), text)?;
+        store.set_article(saved.id, Some(&text))?;
     }
-
-    metadata::write_info(dir, &updated)?;
-    crate::index_bookmark(library, dir, &updated);
-    Ok(updated)
+    Ok(saved)
 }
 
-fn ensure_library_gitignore(library: &Path) {
-    let path = library.join(".gitignore");
-    if path.exists() {
-        return;
+/// Fill fields of `target` that are empty with values from `fetched`.
+pub fn merge_missing(target: &mut Bookmark, fetched: Bookmark) {
+    if target.title.is_empty() || target.title == target.url {
+        target.title = fetched.title;
     }
-    let contents = ".cairn.db\n.cairn.db-wal\n.cairn.db-shm\n.trash/\n";
-    let _ = std::fs::write(path, contents);
+    if target.description.is_none() {
+        target.description = fetched.description;
+    }
+    if target.authors.is_empty() {
+        target.authors = fetched.authors;
+    }
+    if target.site.is_none() {
+        target.site = fetched.site;
+    }
+    if target.year.is_none() {
+        target.year = fetched.year;
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use anyhow::anyhow;
     use tempfile::tempdir;
 
     use super::*;
+    use crate::db;
+
+    fn fetched(title: &str) -> FetchResult {
+        FetchResult {
+            bookmark: Bookmark {
+                url: "https://example.com/article".into(),
+                title: title.into(),
+                description: Some("Fetched description".into()),
+                authors: vec![],
+                site: Some("example.com".into()),
+                year: Some(2025),
+                tags: vec![],
+                added: None,
+            },
+            html: String::new(),
+        }
+    }
 
     #[test]
-    fn capture_survives_enrichment_failure() {
+    fn capture_saves_before_fetching() {
         let temp = tempdir().unwrap();
-        let CaptureResult::Created { dir, .. } =
-            capture_url(temp.path(), "https://example.com/article").unwrap()
+        let mut store = Store::open(&temp.path().join("lib.db")).unwrap();
+        let AddResult::Created(r) = capture_url(&mut store, "https://example.com/article").unwrap()
         else {
             panic!("expected a new bookmark");
         };
+        assert_eq!(r.bookmark.title, "https://example.com/article");
+        assert_eq!(store.count().unwrap(), 1);
+    }
 
-        let result = enrich_saved_bookmark_with(temp.path(), &dir, |_| Err(anyhow!("offline")));
-        assert!(result.is_err());
-        assert!(dir.join("info.toml").is_file());
+    #[test]
+    fn enrichment_fills_missing_fields() {
+        let temp = tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("lib.db")).unwrap();
+        let AddResult::Created(r) = capture_url(&mut store, "https://example.com/article").unwrap()
+        else {
+            panic!();
+        };
+        let saved = apply_fetched(&mut store, &r, fetched("Real title")).unwrap();
+        assert_eq!(saved.bookmark.title, "Real title");
+        assert_eq!(saved.bookmark.year, Some(2025));
+    }
+
+    #[test]
+    fn enrichment_never_overwrites_a_concurrent_edit() {
+        let temp = tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("lib.db")).unwrap();
+        let AddResult::Created(r) = capture_url(&mut store, "https://example.com/article").unwrap()
+        else {
+            panic!();
+        };
+        // Someone edits the bookmark while the fetch is in flight.
+        let mut edited = r.bookmark.clone();
+        edited.title = "Hand-written title".into();
+        store.update(r.id, r.version, &edited).unwrap();
+
+        let err = apply_fetched(&mut store, &r, fetched("Fetched title")).unwrap_err();
+        assert!(db::is_stale_write(&err));
         assert_eq!(
-            metadata::read_info(&dir).unwrap().url,
-            "https://example.com/article"
+            store.get(r.id).unwrap().unwrap().bookmark.title,
+            "Hand-written title"
         );
     }
 
     #[test]
-    fn capture_returns_existing_canonical_duplicate() {
+    fn canonical_duplicate_returns_existing() {
         let temp = tempdir().unwrap();
-        let first = capture_url(temp.path(), "https://www.example.com/article/").unwrap();
-        let first_dir = match first {
-            CaptureResult::Created { dir, .. } => dir,
-            CaptureResult::Existing { .. } => panic!("expected a new bookmark"),
-        };
-
-        let second = capture_url(
-            temp.path(),
-            "http://example.com/article?utm_source=newsletter",
-        )
-        .unwrap();
-        let second_dir = match second {
-            CaptureResult::Existing { dir, .. } => dir,
-            CaptureResult::Created { .. } => panic!("expected an existing bookmark"),
-        };
-
-        assert_eq!(first_dir, second_dir);
-        assert_eq!(storage::list_bookmark_dirs(temp.path()).unwrap().len(), 1);
+        let mut store = Store::open(&temp.path().join("lib.db")).unwrap();
+        capture_url(&mut store, "https://www.example.com/article/").unwrap();
+        assert!(matches!(
+            capture_url(&mut store, "http://example.com/article?utm_source=x").unwrap(),
+            AddResult::Existing(_)
+        ));
     }
 }

@@ -2,11 +2,14 @@
 
 A fast TUI bookmark manager for web URLs.
 
-The filesystem is the source of truth — each bookmark is a directory containing
-an `info.toml` metadata file (and an optional `article.txt` of readability-extracted
-text). SQLite (with FTS5) serves as a disposable full-text search index. Cairn
-reconciles it from the filesystem when the TUI starts, and it remains manually
-rebuildable via `cairn reindex`.
+A library is a single SQLite file (`~/.local/share/cairn/bookmarks.db` by default) holding every
+bookmark, its tags, extracted article text, and a full-text search index.
+Every change is one transaction, so bulk operations such as importing or
+renaming a tag either fully happen or not at all. Several programs can use the
+same library at once: writes queue rather than conflict, duplicate URLs are
+impossible, and an edit based on stale data is refused instead of silently
+overwriting a newer change. The TUI picks up changes made by other programs
+while it is open.
 
 ## Install
 
@@ -28,22 +31,40 @@ just install
 cairn                                  # browse library
 cairn rust                             # browse with "rust" pre-filled
 cairn add https://example.com/article  # save immediately, then fetch metadata
-cairn reindex                          # rebuild search index from filesystem
+cairn import bookmarks.html            # import a browser bookmark export
+cairn import urls.txt -t reading       # import a URL list, tagging each bookmark
+cairn tag list                         # tags with bookmark counts
+cairn tag rename old new               # rename (or merge) a tag everywhere, atomically
+cairn backup snapshot.db               # consistent copy, safe while others write
+cairn reindex                          # rebuild the full-text search index
+cairn libraries                        # list configured libraries
+cairn -L work                          # browse the "work" library
+cairn -L work add https://example.com  # any command accepts --library/-L
 cairn validate                         # check library integrity
 cairn validate --fix                   # auto-fix issues
-cairn rm <slug>                        # move bookmark to .trash
+cairn rm <slug>                        # move bookmark to the trash
 cairn rm <slug> --yes                  # skip confirmation
-cairn restore <slug>                   # restore bookmark from .trash
+cairn restore <slug>                   # restore bookmark from the trash
+cairn trash list                       # show trashed bookmarks
+cairn trash empty                      # permanently delete the trash
+cairn migrate ~/Bookmarks              # copy an old folder library into the database
 ```
 
-Adding a valid HTTP(S) URL writes its `info.toml` before attempting a network
-request. If metadata fetching fails, the bookmark remains saved and can be
+Adding a valid HTTP(S) URL saves it before attempting a network request. If metadata fetching fails, the bookmark remains saved and can be
 enriched later with `r`. URLs are compared canonically, so common variants such
 as tracking parameters, fragments, `www`, or HTTP versus HTTPS do not create
 duplicate records.
 
+`cairn import` reads the Netscape bookmark HTML that Chrome, Firefox, Safari,
+and Edge produce via "Export bookmarks", or a plain text file with one URL per
+line (`-` reads stdin). Folder names become tags (browser containers such as
+"Bookmarks bar" are ignored), and `TAGS`, `ADD_DATE`, and descriptions are kept.
+Imports are offline by default; pass `--fetch` to also fetch metadata and article
+text, or `--dry-run` to preview. Duplicates — within the file or against the
+library — are skipped, so re-running an import is safe.
+
 Search combines fuzzy matching over visible metadata with FTS5 matches across
-title, description, authors, site, tags, URL, and `article.txt` content.
+title, description, authors, site, tags, URL, and extracted article text.
 
 ### TUI keybindings
 
@@ -53,38 +74,36 @@ title, description, authors, site, tags, URL, and `article.txt` content.
 | `g / G`  | Jump to top / bottom                  |
 | `/ or i` | Enter search mode                     |
 | `enter`  | Open URL in browser                   |
-| `e`      | Edit info.toml                        |
+| `e`      | Edit bookmark (as TOML) in `$EDITOR`  |
 | `y`      | Copy URL                              |
 | `Y`      | Copy as markdown link                 |
 | `a`      | Add bookmark (URL)                    |
 | `r`      | Re-enrich selected (refetch metadata) |
 | `R`      | Enrich all with missing fields        |
-| `s`      | Cycle sort (added/site/title/year)    |
+| `s`      | Cycle sort (added/site/title, year if any bookmark has one) |
+| `S`      | Reverse sort direction                |
 | `d`      | Deduplicate library                   |
 | `D`      | Move selected bookmark to trash       |
 | `I`      | Reindex library                       |
 | `V`      | Validate library (read-only)           |
 | `t`      | Browse tags                           |
+| `L`      | Switch library                        |
 | `T`      | Switch theme                          |
 | `c`      | Clear search and tag filter           |
 | `?`      | Help                                  |
 | `q`      | Quit                                  |
 
-## Library layout
+## Library storage
 
-```
-~/Bookmarks/
-  example-com-attention/
-    info.toml
-    article.txt          # readability-extracted text (optional)
-  arxiv-org-1706-03762/
-    info.toml
-```
+Each library is one SQLite database file. While cairn is running, SQLite keeps
+`-wal` and `-shm` files next to it; they are folded back in when the last cairn
+process exits. Copy a library with `cairn backup`, not `cp`, so the snapshot is
+consistent even while it is being written.
 
-Directory naming: `{site-slug}-{title-slug}`, with `-2` suffix on collision.
-Directory names remain stable after enrichment or manual metadata edits.
+Each bookmark has a stable slug, `{site-slug}-{title-slug}` (with a `-2` suffix
+on collision), used by `cairn rm` and `cairn restore`.
 
-### info.toml
+Pressing `e` opens the bookmark in `$EDITOR` as TOML:
 
 ```toml
 url = "https://example.com/article"
@@ -95,8 +114,26 @@ site = "example.com"
 year = 2025
 tags = ["rust", "tui"]
 added = "2026-05-22"
-files = []  # optional associated files
 ```
+
+Saving writes it back in one transaction. If another program changed the
+bookmark while you were editing, the save is refused and your text is kept in
+a temporary file, so nothing is lost.
+
+Tags are lowercase, with spaces turned into `-` and `&` dropped
+(`ML & Vision` becomes `ml-vision`).
+
+### Migrating from a folder library
+
+Older versions stored one directory per bookmark (`info.toml` +
+`article.txt`). Copy such a library into a database with:
+
+```
+cairn migrate ~/Bookmarks
+```
+
+The folders are only read, never changed; trashed bookmarks come along to the
+database trash. Delete the folder once you are happy with the result.
 
 ## Configuration
 
@@ -105,12 +142,32 @@ Optional. cairn works without any config file.
 `~/.config/cairn/config.toml`:
 
 ```toml
-library = "~/Bookmarks"     # default
+library = "personal"        # a .db path, or a name from [libraries]
 editor = "hx"               # defaults to $EDITOR
 browser = "open"            # defaults to $CAIRN_BROWSER or "open"
 theme = "~/.config/themes/tokyo-night-moon.toml"
 theme_catalog = "~/.config/themes/catalog.toml"
 ```
+
+### Multiple libraries
+
+Each library is an independent database file. Name them in config to switch
+between them:
+
+```toml
+library = "personal"        # which one opens by default
+
+[libraries]                 # listed in this order in the picker
+personal = "~/.local/share/cairn/bookmarks.db"
+work = "~/.local/share/cairn/work.db"
+```
+
+Press `L` in the TUI to switch libraries, or pass `--library`/`-L` with a name
+or a `.db` path to any command. Selection order: `--library` >
+`$CAIRN_LIBRARY` > `library` in config > `$XDG_DATA_HOME/cairn/bookmarks.db`
+(`~/.local/share/cairn/bookmarks.db` when `XDG_DATA_HOME` is unset); `$CAIRN_LIBRARY` and
+`library` accept either a name or a path. A new library file is created on
+first use.
 
 `theme` is loaded directly. `theme_catalog` contains an explicit `themes = [...]`
 array used by the picker. Cairn never scans a theme directory. Picker changes

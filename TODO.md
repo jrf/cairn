@@ -4,7 +4,6 @@
 
 ## Next
 
-- [ ] Import from browser bookmark exports (HTML/JSON) #feature
 - [ ] `cairn refresh <bookmark>` to force re-fetch of metadata/article #feature
 
 ## Later
@@ -20,6 +19,7 @@
 
 ## Done
 
+- [x] `cairn import` from browser HTML exports and URL lists #feature
 - [x] Full-text search over metadata and article.txt with startup reconciliation #improvement
 - [x] Recoverable bookmark removal (TUI `D`, `cairn rm`, and `cairn restore`) #feature
 - [x] TUI improvements: SEARCH/BROWSE labels, always startup in browse mode, Ctrl-J/K scrolling, Tab/Ctrl-A toggle with URL fallback helper #improvement

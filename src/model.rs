@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Bookmark {
     pub url: String,
     pub title: String,
@@ -12,6 +12,4 @@ pub struct Bookmark {
     #[serde(default)]
     pub tags: Vec<String>,
     pub added: Option<String>,
-    #[serde(default)]
-    pub files: Vec<String>,
 }

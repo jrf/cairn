@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use anyhow::Result;
@@ -18,15 +17,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
-use crate::config::Config as AppConfig;
-use crate::index;
+use crate::config::{Config as AppConfig, Library};
+use crate::db::{self, AddResult, Record, Store};
 use crate::metadata;
 use crate::model::Bookmark;
-use crate::storage;
 use crate::theme::{self, Theme};
 use crate::validate;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum SortMode {
     Added,
     Site,
@@ -35,28 +33,74 @@ enum SortMode {
 }
 
 impl SortMode {
-    fn next(self) -> Self {
+    /// The next mode in the `s` cycle. Year is skipped when no bookmark
+    /// has one, since it would just repeat the added order.
+    fn next(self, any_year: bool) -> Self {
         match self {
             SortMode::Added => SortMode::Site,
             SortMode::Site => SortMode::Title,
-            SortMode::Title => SortMode::Year,
-            SortMode::Year => SortMode::Added,
+            SortMode::Title if any_year => SortMode::Year,
+            SortMode::Title | SortMode::Year => SortMode::Added,
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            SortMode::Added => "added",
-            SortMode::Site => "site",
-            SortMode::Title => "title",
-            SortMode::Year => "year",
+    /// Footer label, including the direction.
+    fn label(self, reverse: bool) -> &'static str {
+        match (self, reverse) {
+            (SortMode::Added, false) => "added, newest first",
+            (SortMode::Added, true) => "added, oldest first",
+            (SortMode::Site, false) => "site A–Z",
+            (SortMode::Site, true) => "site Z–A",
+            (SortMode::Title, false) => "title A–Z",
+            (SortMode::Title, true) => "title Z–A",
+            (SortMode::Year, false) => "year, newest first",
+            (SortMode::Year, true) => "year, oldest first",
         }
     }
 }
 
+/// Site as it should sort: lowercase, without a leading `www.`, so
+/// `www.example.com` sits next to `example.com`.
+fn site_sort_key(site: Option<&str>) -> String {
+    let site = site.unwrap_or("").to_lowercase();
+    match site.strip_prefix("www.") {
+        Some(rest) => rest.to_string(),
+        None => site,
+    }
+}
+
+/// Order two bookmarks for the browse list. Each mode's natural direction
+/// (newest first for dates, A–Z for text) is flipped by `reverse`. Ties
+/// fall back to newest-added, then title, so the order is stable.
+fn compare_bookmarks(
+    a: &Bookmark,
+    b: &Bookmark,
+    mode: SortMode,
+    reverse: bool,
+) -> std::cmp::Ordering {
+    let added = |x: &Bookmark| x.added.clone().unwrap_or_default();
+    let title = |x: &Bookmark| x.title.to_lowercase();
+    let newest_first = added(b).cmp(&added(a));
+    let primary = match mode {
+        SortMode::Added => newest_first,
+        SortMode::Site => site_sort_key(a.site.as_deref()).cmp(&site_sort_key(b.site.as_deref())),
+        SortMode::Title => title(a).cmp(&title(b)),
+        SortMode::Year => b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0)),
+    };
+    let ordering = primary
+        .then(newest_first)
+        .then_with(|| title(a).cmp(&title(b)));
+    if reverse {
+        ordering.reverse()
+    } else {
+        ordering
+    }
+}
+
 struct Entry {
-    dir: PathBuf,
-    dir_name: String,
+    id: i64,
+    slug: String,
+    version: i64,
     bookmark: Bookmark,
     display: String,
 }
@@ -67,7 +111,12 @@ pub struct App {
     filter: String,
     list_state: ListState,
     config: AppConfig,
-    index: Option<index::Index>,
+    library: Library,
+    store: Store,
+    /// Last seen database change token; a different value means another
+    /// program (or this one) wrote, and the list should be reloaded.
+    change_token: (i64, u64),
+    last_change_check: std::time::Instant,
     theme: Theme,
     input_mode: InputMode,
     should_quit: bool,
@@ -75,6 +124,7 @@ pub struct App {
     all_tags: Vec<String>,
     tag_popup: Option<TagPopup>,
     theme_popup: Option<ThemePopup>,
+    library_popup: Option<LibraryPopup>,
     layout: LayoutMode,
     flash: Option<(String, std::time::Instant)>,
     preview_scroll: u16,
@@ -85,20 +135,22 @@ pub struct App {
     enrich_preview: Option<EnrichPreview>,
     enrich_rx: Option<mpsc::Receiver<Vec<EnrichItem>>>,
     sort_mode: SortMode,
+    /// Flip the sort mode's natural direction (`S`).
+    sort_reverse: bool,
     validate_popup: Option<ValidatePopup>,
     reader_view: Option<ReaderView>,
     delete_confirm: Option<DeleteConfirm>,
 }
 
 struct AddOutcome {
-    dir_name: String,
+    id: i64,
     result: std::result::Result<String, String>,
 }
 
 struct DeleteConfirm {
-    idx: usize,
+    id: i64,
     title: String,
-    dir_name: String,
+    slug: String,
 }
 
 struct ReaderView {
@@ -114,11 +166,20 @@ struct ValidatePopup {
 }
 
 type FieldDiff = (String, String, String);
-type EnrichItem = (usize, Bookmark, Vec<FieldDiff>);
+/// A fetched update for bookmark `id`, computed from `version`.
+struct EnrichItem {
+    id: i64,
+    version: i64,
+    updated: Bookmark,
+    article: Option<String>,
+    diffs: Vec<FieldDiff>,
+}
 
 struct EnrichPreview {
-    idx: usize,
+    id: i64,
+    version: i64,
     updated: Bookmark,
+    article: Option<String>,
     diffs: Vec<FieldDiff>,
     scroll: u16,
     batch_queue: Vec<EnrichItem>,
@@ -254,6 +315,44 @@ impl ThemePopup {
     }
 }
 
+struct LibraryPopup {
+    libraries: Vec<Library>,
+    current: usize,
+    selected: usize,
+}
+
+impl LibraryPopup {
+    fn new(config: &AppConfig, current: &Library) -> Self {
+        let mut libraries = config.libraries();
+        let current_idx = match libraries.iter().position(|lib| lib.path == current.path) {
+            Some(i) => i,
+            None => {
+                libraries.insert(0, current.clone());
+                0
+            }
+        };
+        Self {
+            libraries,
+            current: current_idx,
+            selected: current_idx,
+        }
+    }
+
+    fn move_up(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    fn move_down(&mut self) {
+        if !self.libraries.is_empty() {
+            self.selected = (self.selected + 1).min(self.libraries.len() - 1);
+        }
+    }
+
+    fn selected_library(&self) -> Option<&Library> {
+        self.libraries.get(self.selected)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum LayoutMode {
     Wide,
@@ -297,8 +396,13 @@ enum InputMode {
     Search,
 }
 
-pub fn browse(config: &AppConfig, library: &Path, initial_query: Option<&str>) -> Result<()> {
-    let app = App::new(config, library, initial_query)?;
+pub fn browse(
+    config: &AppConfig,
+    library: Library,
+    store: Store,
+    initial_query: Option<&str>,
+) -> Result<()> {
+    let app = App::new(config, library, store, initial_query)?;
     run_app(app)
 }
 
@@ -349,7 +453,7 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
                 Ok(outcome) => {
                     app.add_rx = None;
                     app.reload_entries();
-                    app.jump_to_dir_name(&outcome.dir_name);
+                    app.jump_to_id(outcome.id);
                     let message = match outcome.result {
                         Ok(title) => format!("Added: {}", title),
                         Err(error) => format!("Saved; metadata fetch failed: {}", error),
@@ -376,18 +480,7 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
                         app.flash =
                             Some(("Nothing to enrich".to_string(), std::time::Instant::now()));
                     } else {
-                        let mut queue = items;
-                        let (idx, updated, diffs) = queue.remove(0);
-                        app.jump_to_entry(idx);
-                        app.enrich_preview = Some(EnrichPreview {
-                            idx,
-                            updated,
-                            diffs,
-                            scroll: 0,
-                            batch_queue: queue,
-                            applied: 0,
-                            skipped: 0,
-                        });
+                        app.advance_enrich_queue(items, 0, 0);
                     }
                     continue;
                 }
@@ -399,10 +492,13 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
             }
         }
 
+        app.poll_external_changes();
+
+        // Wake at least once a second so writes by other programs show up.
         let timeout = if app.flash.is_some() || app.add_rx.is_some() || app.enrich_rx.is_some() {
             std::time::Duration::from_millis(100)
         } else {
-            std::time::Duration::from_secs(60)
+            std::time::Duration::from_secs(1)
         };
         if !event::poll(timeout)? {
             if app.add_rx.is_some() {
@@ -604,6 +700,28 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
                 continue;
             }
 
+            if app.library_popup.is_some() {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        app.library_popup = None;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        app.library_popup.as_mut().unwrap().move_up();
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        app.library_popup.as_mut().unwrap().move_down();
+                    }
+                    KeyCode::Enter => {
+                        let popup = app.library_popup.take().unwrap();
+                        if let Some(library) = popup.selected_library() {
+                            app.switch_library(library.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             if app.theme_popup.is_some() {
                 match key.code {
                     KeyCode::Esc => {
@@ -701,6 +819,9 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
                         app.tag_popup =
                             Some(TagPopup::new(&app.all_tags, &app.entries, &app.tag_filter));
                     }
+                    (KeyCode::Char('L'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                        app.action_library_popup();
+                    }
                     (KeyCode::Char('T'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
                         app.theme_popup =
                             Some(ThemePopup::new(app.config.theme_catalog.as_deref()));
@@ -750,9 +871,15 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
                     (KeyCode::Char('V'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
                         app.action_validate();
                     }
-                    (KeyCode::Char('s'), KeyModifiers::NONE) if app.filter.is_empty() => {
-                        app.sort_mode = app.sort_mode.next();
-                        app.rebuild_filter();
+                    (KeyCode::Char('s'), KeyModifiers::NONE) => {
+                        let any_year = app.entries.iter().any(|e| e.bookmark.year.is_some());
+                        app.sort_mode = app.sort_mode.next(any_year);
+                        app.sort_reverse = false;
+                        app.resort();
+                    }
+                    (KeyCode::Char('S'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                        app.sort_reverse = !app.sort_reverse;
+                        app.resort();
                     }
                     (KeyCode::Char('J'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
                         app.preview_scroll = app.preview_scroll.saturating_add(3);
@@ -774,28 +901,14 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
 }
 
 impl App {
-    fn new(config: &AppConfig, library: &Path, initial_query: Option<&str>) -> Result<Self> {
-        let dirs = storage::list_bookmark_dirs(library)?;
-        let total_dirs = dirs.len();
-        let entries: Vec<Entry> = dirs.into_iter().filter_map(make_entry).collect();
-        let invalid_entries = total_dirs.saturating_sub(entries.len());
-
-        let mut startup_warnings = Vec::new();
-        if invalid_entries > 0 {
-            startup_warnings.push(format!("{} unreadable bookmarks", invalid_entries));
-        }
-        let index = match index::Index::open(library) {
-            Ok(index) => {
-                if let Err(error) = index.reindex(library) {
-                    startup_warnings.push(format!("Index sync failed: {}", error));
-                }
-                Some(index)
-            }
-            Err(error) => {
-                startup_warnings.push(format!("Index unavailable: {}", error));
-                None
-            }
-        };
+    fn new(
+        config: &AppConfig,
+        library: Library,
+        store: Store,
+        initial_query: Option<&str>,
+    ) -> Result<Self> {
+        let entries: Vec<Entry> = store.list()?.into_iter().map(make_entry).collect();
+        let change_token = store.change_token()?;
 
         let filter = initial_query.unwrap_or("").to_string();
         let filtered_indices: Vec<usize> = (0..entries.len()).collect();
@@ -816,7 +929,10 @@ impl App {
             filter,
             list_state: ListState::default(),
             config: config.clone(),
-            index,
+            library,
+            store,
+            change_token,
+            last_change_check: std::time::Instant::now(),
             theme,
             input_mode: InputMode::Browse,
             should_quit: false,
@@ -824,9 +940,9 @@ impl App {
             all_tags,
             tag_popup: None,
             theme_popup: None,
+            library_popup: None,
             layout: LayoutMode::from_config(config.layout.as_deref()),
-            flash: (!startup_warnings.is_empty())
-                .then(|| (startup_warnings.join("; "), std::time::Instant::now())),
+            flash: None,
             preview_scroll: 0,
             show_help: false,
             list_height: 20,
@@ -835,6 +951,7 @@ impl App {
             enrich_preview: None,
             enrich_rx: None,
             sort_mode: SortMode::Added,
+            sort_reverse: false,
             validate_popup: None,
             reader_view: None,
             delete_confirm: None,
@@ -868,14 +985,15 @@ impl App {
             let mut ordered: Vec<usize> = Vec::new();
             let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
-            if let Some(index) = &self.index
-                && let Ok(dir_names) = index.search(&self.filter)
-            {
-                for dir_name in dir_names {
-                    if let Some(idx) = self
-                        .entries
-                        .iter()
-                        .position(|entry| entry.dir_name == dir_name)
+            if let Ok(ids) = self.store.search(&self.filter) {
+                let by_id: std::collections::HashMap<i64, usize> = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (e.id, i))
+                    .collect();
+                for id in ids {
+                    if let Some(&idx) = by_id.get(&id)
                         && allowed.contains(&idx)
                         && seen.insert(idx)
                     {
@@ -914,32 +1032,32 @@ impl App {
 
     fn apply_sort(&mut self) {
         let entries = &self.entries;
+        let (mode, reverse) = (self.sort_mode, self.sort_reverse);
         self.filtered_indices.sort_by(|&a, &b| {
-            let ea = &entries[a];
-            let eb = &entries[b];
-            match self.sort_mode {
-                SortMode::Added => {
-                    let aa = ea.bookmark.added.as_deref().unwrap_or("");
-                    let ba = eb.bookmark.added.as_deref().unwrap_or("");
-                    ba.cmp(aa)
-                }
-                SortMode::Site => {
-                    let aa = ea.bookmark.site.as_deref().unwrap_or("").to_lowercase();
-                    let ba = eb.bookmark.site.as_deref().unwrap_or("").to_lowercase();
-                    aa.cmp(&ba)
-                }
-                SortMode::Title => ea
-                    .bookmark
-                    .title
-                    .to_lowercase()
-                    .cmp(&eb.bookmark.title.to_lowercase()),
-                SortMode::Year => {
-                    let ya = ea.bookmark.year.unwrap_or(0);
-                    let yb = eb.bookmark.year.unwrap_or(0);
-                    yb.cmp(&ya)
-                }
-            }
+            compare_bookmarks(&entries[a].bookmark, &entries[b].bookmark, mode, reverse)
         });
+    }
+
+    /// Re-apply the sort after `s`/`S`, keeping the selected bookmark
+    /// selected. The footer shows the active sort. Search results stay
+    /// ranked by relevance; the new order takes effect once the search is
+    /// cleared, which the flash says, since the footer hides it then.
+    fn resort(&mut self) {
+        if !self.filter.is_empty() {
+            self.flash = Some((
+                format!(
+                    "Sort: {} (after search; results are ranked by match)",
+                    self.sort_mode.label(self.sort_reverse)
+                ),
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+        let selected_id = self.selected_entry().map(|e| e.id);
+        self.rebuild_filter();
+        if let Some(id) = selected_id {
+            self.jump_to_id(id);
+        }
     }
 
     fn selected_entry(&self) -> Option<&Entry> {
@@ -1049,10 +1167,9 @@ impl App {
             Some(e) => e,
             None => return,
         };
-        let article_path = entry.dir.join("article.txt");
         let title = entry.bookmark.title.clone();
-        match std::fs::read_to_string(&article_path) {
-            Ok(text) if !text.trim().is_empty() => {
+        match self.store.article(entry.id) {
+            Ok(Some(text)) => {
                 self.reader_view = Some(ReaderView {
                     title,
                     text,
@@ -1078,16 +1195,10 @@ impl App {
             None => return,
         };
         let entry = &self.entries[idx];
-        let dir_name = entry
-            .dir
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
         self.delete_confirm = Some(DeleteConfirm {
-            idx,
+            id: entry.id,
             title: entry.bookmark.title.clone(),
-            dir_name,
+            slug: entry.slug.clone(),
         });
     }
 
@@ -1096,13 +1207,8 @@ impl App {
             Some(c) => c,
             None => return,
         };
-        let dir = self.entries[confirm.idx].dir.clone();
-        let library = self.config.library_dir();
-        match storage::trash_bookmark_dir(&library, &dir) {
-            Ok(_) => {
-                if let Some(index) = &self.index {
-                    let _ = index.delete(&confirm.dir_name);
-                }
+        match self.store.trash(confirm.id) {
+            Ok(()) => {
                 self.reload_entries();
                 let visible = self.filtered_indices.len();
                 if visible == 0 {
@@ -1112,7 +1218,10 @@ impl App {
                     self.list_state.select(Some(pos));
                 }
                 self.flash = Some((
-                    format!("Moved to trash: {}", confirm.title),
+                    format!(
+                        "Moved to trash: {}  (cairn restore {})",
+                        confirm.title, confirm.slug
+                    ),
                     std::time::Instant::now(),
                 ));
             }
@@ -1122,27 +1231,61 @@ impl App {
         }
     }
 
+    /// Edit the selected bookmark as TOML in `$EDITOR`.
+    ///
+    /// The edit is saved with the version it started from, so if another
+    /// program changed the bookmark meanwhile, the save is refused (and the
+    /// edited text is kept in a file so nothing is lost).
     fn action_edit(&mut self, terminal: &mut Term, tty_ctl: &mut File) -> Result<()> {
-        let entry = match self.selected_entry() {
-            Some(e) => e,
-            None => return Ok(()),
+        let Some(entry) = self.selected_entry() else {
+            return Ok(());
         };
-        let info_path = entry.dir.join("info.toml");
+        let (id, version, slug) = (entry.id, entry.version, entry.slug.clone());
+        let original = metadata::to_toml(&entry.bookmark)?;
+
+        let path = std::env::temp_dir().join(format!("cairn-{}-{}.toml", std::process::id(), slug));
+        std::fs::write(&path, &original)?;
 
         terminal::disable_raw_mode()?;
         tty_ctl.execute(LeaveAlternateScreen)?;
-
-        std::process::Command::new(self.config.editor())
-            .arg(&info_path)
-            .status()?;
-
+        let status = std::process::Command::new(self.config.editor())
+            .arg(&path)
+            .status();
         tty_ctl.execute(EnterAlternateScreen)?;
         terminal::enable_raw_mode()?;
         terminal.clear()?;
 
-        let dir_name = entry.dir_name.clone();
+        let edited = std::fs::read_to_string(&path).unwrap_or_default();
+        let outcome = match status {
+            Err(e) => Err(format!("Could not start editor: {}", e)),
+            Ok(_) if edited == original => Ok("No changes".to_string()),
+            Ok(_) => match metadata::from_toml(&edited) {
+                Err(e) => Err(format!("Invalid TOML, not saved: {}", e)),
+                Ok(bookmark) => match crate::urls::normalize(&bookmark.url) {
+                    Err(e) => Err(format!("Not saved: {}", e)),
+                    Ok(_) => match self.store.update(id, version, &bookmark) {
+                        Ok(_) => Ok("Saved".to_string()),
+                        Err(e) => Err(format!("Not saved: {}", e)),
+                    },
+                },
+            },
+        };
+
+        match outcome {
+            Ok(message) => {
+                let _ = std::fs::remove_file(&path);
+                self.flash = Some((message, std::time::Instant::now()));
+            }
+            Err(message) => {
+                // Keep the user's text so the edit is not lost.
+                self.flash = Some((
+                    format!("{} (your edit is in {})", message, path.display()),
+                    std::time::Instant::now(),
+                ));
+            }
+        }
         self.reload_entries();
-        self.jump_to_dir_name(&dir_name);
+        self.jump_to_id(id);
         Ok(())
     }
 
@@ -1212,42 +1355,42 @@ impl App {
             }
         };
 
-        let library = self.config.library_dir();
-        match crate::capture::capture_url(&library, &input) {
-            Ok(crate::capture::CaptureResult::Existing { dir, bookmark }) => {
+        match crate::capture::capture_url(&mut self.store, &input) {
+            Ok(AddResult::Existing(record)) => {
                 self.filter.clear();
                 self.tag_filter = None;
                 self.reload_entries();
-                if let Some(dir_name) = dir.file_name().and_then(|name| name.to_str()) {
-                    self.jump_to_dir_name(dir_name);
-                }
+                self.jump_to_id(record.id);
                 self.flash = Some((
-                    format!("Already saved: {}", bookmark.title),
+                    format!("Already saved: {}", record.bookmark.title),
                     std::time::Instant::now(),
                 ));
             }
-            Ok(crate::capture::CaptureResult::Created { dir, .. }) => {
-                let dir_name = dir
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
+            Ok(AddResult::Created(record)) => {
+                let id = record.id;
                 self.filter.clear();
                 self.tag_filter = None;
                 self.reload_entries();
-                self.jump_to_dir_name(&dir_name);
+                self.jump_to_id(id);
                 self.flash = Some((
                     "Saved; fetching metadata...".to_string(),
                     std::time::Instant::now(),
                 ));
 
+                // The worker opens its own connection: SQLite serializes
+                // its write with ours, and the version check protects any
+                // edit made while the fetch was in flight.
                 let (tx, rx) = mpsc::channel();
                 self.add_rx = Some(rx);
+                let path = self.library.path.clone();
                 std::thread::spawn(move || {
-                    let result = crate::capture::enrich_saved_bookmark(&library, &dir)
-                        .map(|bookmark| bookmark.title)
+                    let result = Store::open(&path)
+                        .and_then(|mut store| {
+                            crate::capture::enrich_saved_bookmark(&mut store, &record)
+                        })
+                        .map(|saved| saved.bookmark.title)
                         .map_err(|error| error.to_string());
-                    let _ = tx.send(AddOutcome { dir_name, result });
+                    let _ = tx.send(AddOutcome { id, result });
                 });
             }
             Err(error) => {
@@ -1257,35 +1400,16 @@ impl App {
     }
 
     fn action_reindex(&mut self) {
-        let library = self.config.library_dir();
-        match index::Index::open(&library) {
-            Ok(index) => match index.reindex(&library) {
-                Ok(count) => {
-                    self.index = Some(index);
-                    self.flash = Some((
-                        format!("Reindexed {} bookmarks", count),
-                        std::time::Instant::now(),
-                    ));
-                }
-                Err(error) => {
-                    self.flash = Some((
-                        format!("Reindex error: {}", error),
-                        std::time::Instant::now(),
-                    ));
-                }
-            },
-            Err(error) => {
-                self.flash = Some((
-                    format!("Reindex error: {}", error),
-                    std::time::Instant::now(),
-                ));
-            }
-        }
+        let message = match self.store.rebuild_search() {
+            Ok(count) => format!("Reindexed {} bookmarks", count),
+            Err(error) => format!("Reindex error: {}", error),
+        };
+        self.flash = Some((message, std::time::Instant::now()));
+        self.reload_entries();
     }
 
     fn action_validate(&mut self) {
-        let library = self.config.library_dir();
-        match validate::validate(&library, false) {
+        match validate::validate(&mut self.store, false) {
             Ok(result) => {
                 self.validate_popup = Some(ValidatePopup {
                     summary: result.summary(),
@@ -1299,24 +1423,105 @@ impl App {
         }
     }
 
-    fn reload_entries(&mut self) {
-        let library = self.config.library_dir();
-        if self.index.is_none() {
-            self.index = index::Index::open(&library).ok();
-        }
-        if let Some(index) = &self.index
-            && let Err(error) = index.reindex(&library)
-        {
+    fn action_library_popup(&mut self) {
+        let popup = LibraryPopup::new(&self.config, &self.library);
+        if popup.libraries.len() < 2 {
             self.flash = Some((
-                format!("Index sync failed: {}", error),
+                "No other libraries; add [libraries] to config.toml".to_string(),
                 std::time::Instant::now(),
             ));
+            return;
         }
-        let dirs = match storage::list_bookmark_dirs(&library) {
-            Ok(d) => d,
-            Err(_) => return,
+        self.library_popup = Some(popup);
+    }
+
+    /// Switch the session to another library, resetting library-specific state.
+    fn switch_library(&mut self, library: Library) {
+        if library.path == self.library.path {
+            return;
+        }
+        // Background workers hold entry indices and paths from the current
+        // library; switching underneath them would apply results to the
+        // wrong bookmarks.
+        if self.add_rx.is_some() || self.enrich_rx.is_some() || self.enrich_preview.is_some() {
+            self.flash = Some((
+                "Wait for the current fetch to finish before switching".to_string(),
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+
+        let store = match Store::open(&library.path) {
+            Ok(store) => store,
+            Err(error) => {
+                self.flash = Some((
+                    format!("Cannot open {}: {}", library.label(), error),
+                    std::time::Instant::now(),
+                ));
+                return;
+            }
         };
-        self.entries = dirs.into_iter().filter_map(make_entry).collect();
+        self.library = library;
+        self.store = store;
+        self.filter.clear();
+        self.tag_filter = None;
+        self.add_input = None;
+        self.delete_confirm = None;
+        self.reader_view = None;
+        self.validate_popup = None;
+        self.preview_scroll = 0;
+        self.input_mode = InputMode::Browse;
+        self.reload_entries();
+        self.list_state
+            .select((!self.filtered_indices.is_empty()).then_some(0));
+        self.flash = Some((
+            format!(
+                "Library: {} ({} bookmarks)",
+                self.library.label(),
+                self.entries.len()
+            ),
+            std::time::Instant::now(),
+        ));
+    }
+
+    /// Re-read the list if another program wrote to the database.
+    fn poll_external_changes(&mut self) {
+        if self.last_change_check.elapsed() < std::time::Duration::from_millis(900) {
+            return;
+        }
+        self.last_change_check = std::time::Instant::now();
+        // Don't pull the list out from under a modal interaction.
+        if self.delete_confirm.is_some() || self.add_input.is_some() {
+            return;
+        }
+        if let Ok(token) = self.store.change_token()
+            && token != self.change_token
+        {
+            let selected_id = self.selected_entry().map(|e| e.id);
+            self.reload_entries();
+            if let Some(id) = selected_id {
+                self.jump_to_id(id);
+            }
+        }
+    }
+
+    /// Reload entries from the database, keeping filters.
+    fn reload_entries(&mut self) {
+        match self.store.list() {
+            Ok(records) => {
+                self.entries = records.into_iter().map(make_entry).collect();
+            }
+            Err(error) => {
+                self.flash = Some((
+                    format!("Could not read library: {}", error),
+                    std::time::Instant::now(),
+                ));
+                return;
+            }
+        }
+        if let Ok(token) = self.store.change_token() {
+            self.change_token = token;
+        }
 
         let mut tag_set = std::collections::BTreeSet::new();
         for e in &self.entries {
@@ -1336,62 +1541,56 @@ impl App {
             Some(s) => s,
             None => return,
         };
-        let idx = self.filtered_indices[selected];
-        let bookmark = self.entries[idx].bookmark.clone();
-        let dir = self.entries[idx].dir.clone();
-
+        let Some(&idx) = self.filtered_indices.get(selected) else {
+            return;
+        };
+        let work = vec![self.enrich_work(idx)];
         self.flash = Some(("Fetching...".to_string(), std::time::Instant::now()));
-        let (tx, rx) = mpsc::channel();
-        self.enrich_rx = Some(rx);
-
-        std::thread::spawn(move || {
-            let result = match enrich_bookmark(&bookmark, &dir) {
-                Ok(Some(updated)) => {
-                    let diffs = compute_diffs(&bookmark, &updated);
-                    if diffs.is_empty() {
-                        vec![]
-                    } else {
-                        vec![(idx, updated, diffs)]
-                    }
-                }
-                _ => vec![],
-            };
-            let _ = tx.send(result);
-        });
+        self.spawn_enrich(work);
     }
 
     fn action_enrich_all(&mut self) {
         if self.enrich_rx.is_some() {
             return;
         }
-
-        let work: Vec<(usize, Bookmark, std::path::PathBuf)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| needs_enrich(&e.bookmark))
-            .map(|(i, e)| (i, e.bookmark.clone(), e.dir.clone()))
+        let work: Vec<_> = (0..self.entries.len())
+            .filter(|&i| needs_enrich(&self.entries[i].bookmark))
+            .map(|i| self.enrich_work(i))
             .collect();
-
         if work.is_empty() {
             self.flash = Some(("Nothing to enrich".to_string(), std::time::Instant::now()));
             return;
         }
-
         self.flash = Some((
             format!("Fetching {} entries...", work.len()),
             std::time::Instant::now(),
         ));
+        self.spawn_enrich(work);
+    }
+
+    fn enrich_work(&self, idx: usize) -> (i64, i64, Bookmark) {
+        let e = &self.entries[idx];
+        (e.id, e.version, e.bookmark.clone())
+    }
+
+    /// Fetch in the background (network only, no database access); results
+    /// are reviewed and saved with a version check in `apply_enrich`.
+    fn spawn_enrich(&mut self, work: Vec<(i64, i64, Bookmark)>) {
         let (tx, rx) = mpsc::channel();
         self.enrich_rx = Some(rx);
-
         std::thread::spawn(move || {
             let mut items: Vec<EnrichItem> = Vec::new();
-            for (idx, bookmark, dir) in work {
-                if let Ok(Some(updated)) = enrich_bookmark(&bookmark, &dir) {
+            for (id, version, bookmark) in work {
+                if let Ok(Some((updated, article))) = enrich_bookmark(&bookmark) {
                     let diffs = compute_diffs(&bookmark, &updated);
                     if !diffs.is_empty() {
-                        items.push((idx, updated, diffs));
+                        items.push(EnrichItem {
+                            id,
+                            version,
+                            updated,
+                            article,
+                            diffs,
+                        });
                     }
                 }
             }
@@ -1404,12 +1603,27 @@ impl App {
             Some(ep) => ep,
             None => return,
         };
-        let library = self.config.library_dir();
-        let _ = metadata::write_info(&self.entries[ep.idx].dir, &ep.updated);
-        crate::index_bookmark(&library, &self.entries[ep.idx].dir, &ep.updated);
-        self.update_entry_display(ep.idx, ep.updated);
-        let applied = ep.applied + 1;
-        self.advance_enrich_queue(ep.batch_queue, applied, ep.skipped);
+        let (mut applied, mut skipped) = (ep.applied, ep.skipped);
+        match self.store.update(ep.id, ep.version, &ep.updated) {
+            Ok(saved) => {
+                if let Some(text) = ep.article.as_deref() {
+                    let _ = self.store.set_article(saved.id, Some(text));
+                }
+                applied += 1;
+            }
+            Err(error) => {
+                skipped += 1;
+                let message = if db::is_stale_write(&error) {
+                    "Not saved: bookmark was edited since the fetch started; press r to refetch"
+                        .to_string()
+                } else {
+                    format!("Not saved: {}", error)
+                };
+                self.flash = Some((message, std::time::Instant::now()));
+            }
+        }
+        self.reload_entries();
+        self.advance_enrich_queue(ep.batch_queue, applied, skipped);
     }
 
     fn skip_enrich(&mut self) {
@@ -1444,12 +1658,14 @@ impl App {
             self.flash = Some((msg, std::time::Instant::now()));
             return;
         }
-        let (idx, updated, diffs) = queue.remove(0);
-        self.jump_to_entry(idx);
+        let item = queue.remove(0);
+        self.jump_to_id(item.id);
         self.enrich_preview = Some(EnrichPreview {
-            idx,
-            updated,
-            diffs,
+            id: item.id,
+            version: item.version,
+            updated: item.updated,
+            article: item.article,
+            diffs: item.diffs,
             scroll: 0,
             batch_queue: queue,
             applied,
@@ -1464,33 +1680,22 @@ impl App {
         }
     }
 
-    fn jump_to_dir_name(&mut self, dir_name: &str) {
-        if let Some(entry_idx) = self
-            .entries
-            .iter()
-            .position(|entry| entry.dir_name == dir_name)
-        {
+    fn jump_to_id(&mut self, id: i64) {
+        if let Some(entry_idx) = self.entries.iter().position(|entry| entry.id == id) {
             self.jump_to_entry(entry_idx);
         }
     }
-
-    fn update_entry_display(&mut self, idx: usize, b: Bookmark) {
-        let display = entry_display(&b);
-        self.entries[idx].bookmark = b;
-        self.entries[idx].display = display;
-    }
 }
 
-fn make_entry(dir: PathBuf) -> Option<Entry> {
-    let dir_name = dir.file_name()?.to_string_lossy().to_string();
-    let bookmark = metadata::read_info(&dir).ok()?;
-    let display = entry_display(&bookmark);
-    Some(Entry {
-        dir,
-        dir_name,
-        bookmark,
+fn make_entry(record: Record) -> Entry {
+    let display = entry_display(&record.bookmark);
+    Entry {
+        id: record.id,
+        slug: record.slug,
+        version: record.version,
+        bookmark: record.bookmark,
         display,
-    })
+    }
 }
 
 fn entry_display(b: &Bookmark) -> String {
@@ -1548,38 +1753,21 @@ fn needs_enrich(b: &Bookmark) -> bool {
         || b.year.is_none()
 }
 
-fn enrich_bookmark(b: &Bookmark, _dir: &Path) -> Result<Option<Bookmark>> {
+/// Fetch metadata (and article text) for `b`. Network only.
+fn enrich_bookmark(b: &Bookmark) -> Result<Option<(Bookmark, Option<String>)>> {
     use crate::fetch;
 
     if b.url.is_empty() {
         return Ok(None);
     }
-
     let fetched = match fetch::fetch_url(&b.url) {
         Ok(f) => f,
         Err(_) => return Ok(None),
     };
-    let fetched_bookmark = fetched.bookmark;
-
+    let article = fetch::extract_article(&fetched.html, &b.url);
     let mut updated = b.clone();
-
-    if updated.title.is_empty() || updated.title == updated.url {
-        updated.title = fetched_bookmark.title;
-    }
-    if updated.description.is_none() {
-        updated.description = fetched_bookmark.description;
-    }
-    if updated.authors.is_empty() {
-        updated.authors = fetched_bookmark.authors;
-    }
-    if updated.site.is_none() {
-        updated.site = fetched_bookmark.site;
-    }
-    if updated.year.is_none() {
-        updated.year = fetched_bookmark.year;
-    }
-
-    Ok(Some(updated))
+    crate::capture::merge_missing(&mut updated, fetched.bookmark);
+    Ok(Some((updated, article)))
 }
 
 fn pipe_to_pbcopy(s: &str) -> std::io::Result<()> {
@@ -1733,29 +1921,36 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
     let bottom_left = Line::from(bottom_spans);
 
-    let sort_right = if app.sort_mode != SortMode::Added && app.filter.is_empty() {
+    let default_sort = app.sort_mode == SortMode::Added && !app.sort_reverse;
+    let sort_right = if !default_sort && app.filter.is_empty() {
         Line::from(Span::styled(
-            format!(" sort: {} ", app.sort_mode.label()),
+            format!(" sort: {} ", app.sort_mode.label(app.sort_reverse)),
             s_hl,
         ))
     } else {
         Line::default()
     };
 
+    let list_title = if app.config.libraries().is_empty() {
+        " Bookmarks ".to_string()
+    } else {
+        format!(" Bookmarks · {} ", app.library.label())
+    };
     let list_block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style)
-        .title(Line::from(Span::styled(" Bookmarks ", s_hl)))
+        .title(Line::from(Span::styled(list_title, s_hl)))
         .title_bottom(bottom_left)
         .title_bottom(sort_right.alignment(ratatui::layout::Alignment::Right));
 
     let list_inner = list_block.inner(list_area);
     f.render_widget(list_block, list_area);
 
-    app.list_height = list_inner.height as usize;
     let list_width = list_inner.width as usize;
-    let prefix_width = 3 + 10 + 16; // marker + date + site
-    let title_max = list_width.saturating_sub(prefix_width);
+    // marker (" > ") + date (" 2026-12-15 ") + site ("{:>14}  ")
+    let marker_width = 3;
+    let columns_width = DATE_COLUMN_WIDTH + SITE_COLUMN_WIDTH;
+    let title_max = list_width.saturating_sub(marker_width + columns_width);
 
     if app.filtered_indices.is_empty() {
         let is_query_importable = is_importable(&app.filter);
@@ -1816,15 +2011,29 @@ fn draw(f: &mut Frame, app: &mut App) {
                     .map(|s| format!("{:>14}  ", truncate_str(s, 14)))
                     .unwrap_or_else(|| "                ".to_string());
 
-                let title = truncate_ellipsis(&b.title, title_max);
-
-                ListItem::new(Line::from(vec![
+                // Long titles wrap under the title column; the date and
+                // site columns stay one line tall.
+                let mut title_lines = wrap_words(&b.title, title_max, MAX_TITLE_LINES).into_iter();
+                let mut lines = vec![Line::from(vec![
                     Span::styled(date_str, s_date),
                     Span::styled(site_str, s_author),
-                    Span::styled(title, s_text),
-                ]))
+                    Span::styled(title_lines.next().unwrap_or_default(), s_text),
+                ])];
+                let indent = " ".repeat(columns_width);
+                lines.extend(title_lines.map(|rest| {
+                    Line::from(vec![Span::raw(indent.clone()), Span::styled(rest, s_text)])
+                }));
+                ListItem::new(lines)
             })
             .collect();
+
+        // Page/half-page scrolling moves by items, so count how many fit.
+        let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
+        app.list_height = items_that_fit(
+            &heights,
+            app.list_state.offset(),
+            list_inner.height as usize,
+        );
 
         let list = List::new(items)
             .highlight_style(
@@ -1840,7 +2049,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     if let Some(pane_area) = preview_area {
         let preview_title = app
             .selected_entry()
-            .map(|e| Line::from(Span::styled(format!(" {} ", e.dir_name), s_hl)))
+            .map(|e| Line::from(Span::styled(format!(" {} ", e.slug), s_hl)))
             .unwrap_or_default();
 
         let preview_block = Block::default()
@@ -1993,8 +2202,86 @@ fn draw(f: &mut Frame, app: &mut App) {
         f.render_widget(Paragraph::new(hint), popup_chunks[1]);
     }
 
+    if let Some(ref popup) = app.library_popup {
+        let area = f.area();
+        let label_width = popup
+            .libraries
+            .iter()
+            .map(|lib| lib.label().chars().count())
+            .max()
+            .unwrap_or(0);
+        let height = (popup.libraries.len() as u16 + 3).min(area.height.saturating_sub(2));
+        let width = 64.min(area.width.saturating_sub(4));
+        let popup_area = Rect::new(
+            area.x + area.width.saturating_sub(width) / 2,
+            area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        );
+
+        f.render_widget(Clear, popup_area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .style(Style::default().bg(t.popup_bg))
+            .border_style(Style::default().fg(t.popup_border))
+            .title(" Library ")
+            .title_style(s_author.add_modifier(Modifier::BOLD));
+        let inner = block.inner(popup_area);
+        f.render_widget(block, popup_area);
+
+        let popup_chunks =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+        let max_visible = usize::from(popup_chunks[0].height).max(1);
+        let scroll = popup.selected.saturating_sub(max_visible.saturating_sub(1));
+
+        let lines: Vec<Line> = popup
+            .libraries
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(max_visible)
+            .map(|(i, lib)| {
+                let is_selected = i == popup.selected;
+                let prefix = if is_selected { " > " } else { "   " };
+                let current = if i == popup.current { " *" } else { "  " };
+                let (name_style, path_style) = if is_selected {
+                    let sel = Style::default().bg(t.selection);
+                    (
+                        sel.fg(t.text).add_modifier(Modifier::BOLD),
+                        sel.fg(t.text_muted),
+                    )
+                } else {
+                    (s_dim, s_muted)
+                };
+                Line::from(vec![
+                    Span::styled(
+                        format!(
+                            "{}{:width$}{}  ",
+                            prefix,
+                            lib.label(),
+                            current,
+                            width = label_width
+                        ),
+                        name_style,
+                    ),
+                    Span::styled(crate::config::tilde_path(&lib.path), path_style),
+                ])
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines), popup_chunks[0]);
+
+        let hint = Line::from(Span::styled(" enter switch  esc cancel", s_muted));
+        f.render_widget(Paragraph::new(hint), popup_chunks[1]);
+    }
+
     if let Some(ref ep) = app.enrich_preview {
-        let title_text = truncate_ellipsis(&app.entries[ep.idx].bookmark.title, 40);
+        let current_title = app
+            .entries
+            .iter()
+            .find(|e| e.id == ep.id)
+            .map(|e| e.bookmark.title.as_str())
+            .unwrap_or(ep.updated.title.as_str());
+        let title_text = truncate_ellipsis(current_title, 40);
         let batch_info = if !ep.batch_queue.is_empty() || ep.applied > 0 || ep.skipped > 0 {
             let remaining = ep.batch_queue.len() + 1;
             let total = ep.applied + ep.skipped + remaining;
@@ -2136,7 +2423,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             ("J / K", "Scroll preview down / up"),
             ("/ or i", "Enter search mode"),
             ("enter", "Open URL in browser"),
-            ("e", "Edit info.toml"),
+            ("e", "Edit bookmark in $EDITOR"),
             ("y", "Copy URL"),
             ("Y", "Copy as markdown link"),
             ("space", "Open reader (article text)"),
@@ -2144,12 +2431,14 @@ fn draw(f: &mut Frame, app: &mut App) {
             ("r", "Refetch metadata for selected"),
             ("R", "Refetch metadata for all w/ missing fields"),
             ("s", "Cycle sort (added/site/title/year)"),
+            ("S", "Reverse sort direction"),
             ("d", "Deduplicate library"),
             ("D", "Move selected bookmark to trash"),
             ("I", "Reindex library"),
             ("V", "Validate library (read-only)"),
             ("c", "Clear search and tag filter"),
             ("t", "Browse tags"),
+            ("L", "Switch library"),
             ("T", "Switch theme"),
             ("?", "Show this help"),
             ("q / esc", "Quit"),
@@ -2327,6 +2616,94 @@ fn draw_preview(f: &mut Frame, app: &App, area: ratatui::layout::Rect, s: &Style
     }
 }
 
+const DATE_COLUMN_WIDTH: usize = 12;
+const SITE_COLUMN_WIDTH: usize = 16;
+/// Titles longer than this many lines end with an ellipsis.
+const MAX_TITLE_LINES: usize = 3;
+
+/// Word-wrap `s` to `width` display columns, using at most `max_lines`
+/// lines; overflow is cut with `…`. Words longer than a line are broken.
+fn wrap_words(s: &str, width: usize, max_lines: usize) -> Vec<String> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+    if width < 2 || max_lines == 0 {
+        return vec![s.to_string()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0;
+    let mut truncated = false;
+
+    'words: for word in s.split_whitespace() {
+        let word_width = word.width();
+        let gap = usize::from(!current.is_empty());
+        if current_width + gap + word_width <= width {
+            if gap == 1 {
+                current.push(' ');
+            }
+            current.push_str(word);
+            current_width += gap + word_width;
+            continue;
+        }
+        // Start a new line for the word, breaking it if it is too long.
+        let mut rest = word;
+        loop {
+            if !current.is_empty() {
+                if lines.len() + 1 == max_lines {
+                    truncated = true;
+                    break 'words;
+                }
+                lines.push(std::mem::take(&mut current));
+            }
+            if rest.width() <= width {
+                current.push_str(rest);
+                current_width = rest.width();
+                break;
+            }
+            let mut taken = 0;
+            let split = rest
+                .char_indices()
+                .find(|&(_, ch)| {
+                    taken += ch.width().unwrap_or(0);
+                    taken > width
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(rest.len());
+            current.push_str(&rest[..split]);
+            current_width = width;
+            rest = &rest[split..];
+        }
+    }
+
+    if truncated {
+        // Make room for the ellipsis on the last line.
+        while current_width + 1 > width {
+            match current.pop() {
+                Some(ch) => current_width -= ch.width().unwrap_or(0),
+                None => break,
+            }
+        }
+        current = current.trim_end().to_string();
+        current.push('…');
+    }
+    lines.push(current);
+    lines
+}
+
+/// How many list items, starting at `offset`, fit in `height` rows.
+fn items_that_fit(heights: &[usize], offset: usize, height: usize) -> usize {
+    let mut used = 0;
+    let mut count = 0;
+    for &h in heights.iter().skip(offset) {
+        if used + h > height {
+            break;
+        }
+        used += h;
+        count += 1;
+    }
+    count.max(1)
+}
+
 fn truncate_str(s: &str, max: usize) -> &str {
     if s.len() <= max {
         s
@@ -2347,8 +2724,8 @@ fn truncate_ellipsis(s: &str, max: usize) -> String {
 // --- Dedup TUI ---
 
 fn run_dedup(terminal: &mut Term, app: &mut App) -> Result<()> {
-    let library = app.config.library_dir();
-    let groups = find_duplicate_groups(&library)?;
+    let records = app.store.list()?;
+    let groups = db::duplicate_groups(&records);
     if groups.is_empty() {
         app.flash = Some(("No duplicates found".to_string(), std::time::Instant::now()));
         return Ok(());
@@ -2359,7 +2736,14 @@ fn run_dedup(terminal: &mut Term, app: &mut App) -> Result<()> {
 
     for (group_idx, group) in groups.iter().enumerate() {
         let mut selected: usize = 0;
-        let entries: Vec<DedupEntry> = group.iter().map(|p| DedupEntry::from_path(p)).collect();
+        let entries: Vec<DedupEntry> = group
+            .iter()
+            .filter_map(|id| records.iter().find(|r| r.id == *id))
+            .map(DedupEntry::from_record)
+            .collect();
+        if entries.len() < 2 {
+            continue;
+        }
 
         if let Some((best, _)) = entries.iter().enumerate().max_by_key(|(_, e)| e.score) {
             selected = best;
@@ -2395,7 +2779,7 @@ fn run_dedup(terminal: &mut Term, app: &mut App) -> Result<()> {
                     (KeyCode::Enter, _) => {
                         for (i, entry) in entries.iter().enumerate() {
                             if i != selected {
-                                storage::trash_bookmark_dir(&library, &entry.path)?;
+                                app.store.trash(entry.id)?;
                                 removed += 1;
                             }
                         }
@@ -2419,36 +2803,19 @@ fn run_dedup(terminal: &mut Term, app: &mut App) -> Result<()> {
 }
 
 struct DedupEntry {
-    path: PathBuf,
-    dir_name: String,
+    id: i64,
+    slug: String,
     bookmark: Bookmark,
     score: u32,
 }
 
 impl DedupEntry {
-    fn from_path(path: &Path) -> Self {
-        let dir_name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let bookmark = metadata::read_info(path).unwrap_or_else(|_| Bookmark {
-            url: String::new(),
-            title: "Unknown".to_string(),
-            description: None,
-            authors: vec![],
-            site: None,
-            year: None,
-            tags: vec![],
-            added: None,
-            files: vec![],
-        });
-        let score = metadata_score(&bookmark);
+    fn from_record(record: &Record) -> Self {
         Self {
-            path: path.to_path_buf(),
-            dir_name,
-            bookmark,
-            score,
+            id: record.id,
+            slug: record.slug.clone(),
+            score: metadata_score(&record.bookmark),
+            bookmark: record.bookmark.clone(),
         }
     }
 }
@@ -2480,82 +2847,6 @@ fn metadata_score(b: &Bookmark) -> u32 {
         score += 1;
     }
     score
-}
-
-fn find_duplicate_groups(library: &Path) -> Result<Vec<Vec<PathBuf>>> {
-    use std::collections::{HashMap, HashSet};
-
-    let dirs = storage::list_bookmark_dirs(library)?;
-    let mut by_url: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    let mut by_title: HashMap<String, Vec<PathBuf>> = HashMap::new();
-
-    for dir in &dirs {
-        let b = match metadata::read_info(dir) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-
-        let canonical_url = canonicalize_url(&b.url);
-        if !canonical_url.is_empty() {
-            by_url.entry(canonical_url).or_default().push(dir.clone());
-        }
-
-        let normalized_title = b.title.trim().to_lowercase();
-        if !normalized_title.is_empty() {
-            by_title
-                .entry(normalized_title)
-                .or_default()
-                .push(dir.clone());
-        }
-    }
-
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut groups: Vec<Vec<PathBuf>> = Vec::new();
-
-    for paths in by_url.values() {
-        if paths.len() > 1 {
-            let group: Vec<_> = paths
-                .iter()
-                .filter(|p| !seen.contains(*p))
-                .cloned()
-                .collect();
-            if group.len() > 1 {
-                for p in &group {
-                    seen.insert(p.clone());
-                }
-                groups.push(group);
-            }
-        }
-    }
-
-    for paths in by_title.values() {
-        if paths.len() > 1 {
-            let group: Vec<_> = paths
-                .iter()
-                .filter(|p| !seen.contains(*p))
-                .cloned()
-                .collect();
-            if group.len() > 1 {
-                for p in &group {
-                    seen.insert(p.clone());
-                }
-                groups.push(group);
-            }
-        }
-    }
-
-    Ok(groups)
-}
-
-fn canonicalize_url(url: &str) -> String {
-    let s = url.trim().to_lowercase();
-    let s = s.trim_end_matches('/');
-    let s = s
-        .strip_prefix("https://")
-        .or_else(|| s.strip_prefix("http://"))
-        .unwrap_or(s);
-    let s = s.strip_prefix("www.").unwrap_or(s);
-    s.to_string()
 }
 
 fn draw_dedup(
@@ -2601,7 +2892,7 @@ fn draw_dedup(
         .enumerate()
         .map(|(i, e)| {
             let marker = if i == selected { "> " } else { "  " };
-            let label = format!("{}{} ({}/8)", marker, e.dir_name, e.score);
+            let label = format!("{}{} ({}/8)", marker, e.slug, e.score);
             let style = if i == selected {
                 s_author.add_modifier(Modifier::BOLD)
             } else {
@@ -2676,4 +2967,116 @@ fn draw_dedup(
             .wrap(Wrap { trim: false }),
         chunks[1],
     );
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    fn bm(title: &str, site: Option<&str>, added: &str, year: Option<u16>) -> Bookmark {
+        Bookmark {
+            title: title.to_string(),
+            site: site.map(str::to_string),
+            added: Some(added.to_string()),
+            year,
+            ..Default::default()
+        }
+    }
+
+    fn sorted(items: &[Bookmark], mode: SortMode, reverse: bool) -> Vec<String> {
+        let mut v: Vec<&Bookmark> = items.iter().collect();
+        v.sort_by(|a, b| compare_bookmarks(a, b, mode, reverse));
+        v.into_iter().map(|b| b.title.clone()).collect()
+    }
+
+    #[test]
+    fn site_sort_ignores_www_and_breaks_ties_by_newest() {
+        let items = [
+            bm("b-old", Some("example.com"), "2024-01-01", None),
+            bm("z", Some("zeta.org"), "2025-01-01", None),
+            bm("b-new", Some("www.Example.com"), "2026-01-01", None),
+            bm("a", Some("alpha.net"), "2023-01-01", None),
+        ];
+        assert_eq!(
+            sorted(&items, SortMode::Site, false),
+            ["a", "b-new", "b-old", "z"]
+        );
+        assert_eq!(
+            sorted(&items, SortMode::Site, true),
+            ["z", "b-old", "b-new", "a"]
+        );
+    }
+
+    #[test]
+    fn added_sort_reverses_to_oldest_first() {
+        let items = [
+            bm("mid", None, "2025-06-01", None),
+            bm("new", None, "2026-01-01", None),
+            bm("old", None, "2020-01-01", None),
+        ];
+        assert_eq!(
+            sorted(&items, SortMode::Added, false),
+            ["new", "mid", "old"]
+        );
+        assert_eq!(sorted(&items, SortMode::Added, true), ["old", "mid", "new"]);
+    }
+
+    #[test]
+    fn title_sort_is_case_insensitive() {
+        let items = [
+            bm("beta", None, "2026-01-01", None),
+            bm("Alpha", None, "2026-01-01", None),
+        ];
+        assert_eq!(sorted(&items, SortMode::Title, false), ["Alpha", "beta"]);
+    }
+
+    #[test]
+    fn year_is_skipped_in_the_cycle_without_years() {
+        assert_eq!(SortMode::Title.next(false), SortMode::Added);
+        assert_eq!(SortMode::Title.next(true), SortMode::Year);
+        assert_eq!(SortMode::Year.next(false), SortMode::Added);
+    }
+
+    #[test]
+    fn short_titles_stay_on_one_line() {
+        assert_eq!(wrap_words("TPRM", 20, 3), vec!["TPRM"]);
+    }
+
+    #[test]
+    fn long_titles_wrap_at_word_boundaries() {
+        assert_eq!(
+            wrap_words("Onboard an Application Service - Launchpad ESC Pro", 30, 3),
+            vec!["Onboard an Application Service", "- Launchpad ESC Pro"]
+        );
+    }
+
+    #[test]
+    fn overflow_ends_with_ellipsis_within_width() {
+        let lines = wrap_words("one two three four five six seven eight", 9, 2);
+        assert_eq!(lines, vec!["one two", "three…"]);
+        assert!(lines.iter().all(|l| l.chars().count() <= 9));
+    }
+
+    #[test]
+    fn long_words_are_broken() {
+        assert_eq!(
+            wrap_words("RITM3225411RITM3225411", 10, 3),
+            vec!["RITM322541", "1RITM32254", "11"]
+        );
+    }
+
+    #[test]
+    fn wide_characters_count_double() {
+        assert_eq!(
+            wrap_words("日本語 テキスト", 7, 3),
+            vec!["日本語", "テキス", "ト"]
+        );
+    }
+
+    #[test]
+    fn items_that_fit_counts_multi_line_items() {
+        assert_eq!(items_that_fit(&[1, 2, 2, 1], 0, 5), 3);
+        assert_eq!(items_that_fit(&[1, 2, 2, 1], 2, 5), 2);
+        assert_eq!(items_that_fit(&[3], 0, 2), 1);
+    }
 }
