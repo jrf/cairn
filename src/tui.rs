@@ -2015,9 +2015,15 @@ fn draw(f: &mut Frame, app: &mut App) {
     f.render_widget(list_block, list_area);
 
     let list_width = list_inner.width as usize;
-    // marker (" > ") + indent + title
+    // marker (" > ") + indent + site column + title. The site column is
+    // dropped when the list is too narrow to leave the title room.
     let marker_width = 3;
-    let title_max = list_width.saturating_sub(marker_width + TITLE_INDENT);
+    let site_width = if list_width >= marker_width + TITLE_INDENT + SITE_COLUMN + MIN_TITLE_WIDTH {
+        SITE_COLUMN
+    } else {
+        0
+    };
+    let title_max = list_width.saturating_sub(marker_width + TITLE_INDENT + site_width);
 
     if app.filtered_indices.is_empty() {
         let is_query_importable = is_importable(&app.filter);
@@ -2066,32 +2072,33 @@ fn draw(f: &mut Frame, app: &mut App) {
             .map(|&idx| {
                 let b = &app.entries[idx].bookmark;
 
-                // Rows show only the title, wrapped. The site, URL and
-                // added date are in the preview pane, and search still
-                // matches site and URL (see `entry_display`). Wrapped lines
-                // hang further right so each title's first line stands out.
+                // Each row is the site's domain, in the same colour on every
+                // row, then the title, wrapped. The full address, URL and
+                // added date are in the preview pane. Wrapped lines hang a
+                // little further right so each title's first line stands out.
                 let wrapped = wrap_words_hanging(
                     &b.title,
                     title_max,
                     title_max.saturating_sub(HANGING_INDENT),
                     MAX_TITLE_LINES,
                 );
-                // A trailing source such as " - YouTube" is drawn in the
-                // site colour, so the page name stands out.
-                let normalized = b.title.split_whitespace().collect::<Vec<_>>().join(" ");
-                let segments = match title_suffix_start(&normalized) {
-                    Some(split) => split_lines_at(&normalized, &wrapped, split),
-                    None => wrapped.into_iter().map(|l| vec![(l, false)]).collect(),
-                };
-                let lines: Vec<Line> = segments
+                let lines: Vec<Line> = wrapped
                     .into_iter()
                     .enumerate()
-                    .map(|(i, parts)| {
-                        let indent = TITLE_INDENT + if i == 0 { 0 } else { HANGING_INDENT };
-                        let mut spans = vec![Span::raw(" ".repeat(indent))];
-                        spans.extend(parts.into_iter().map(|(text, is_suffix)| {
-                            Span::styled(text, if is_suffix { s_author } else { s_text })
-                        }));
+                    .map(|(i, text)| {
+                        let mut spans = vec![Span::raw(" ".repeat(TITLE_INDENT))];
+                        if i == 0 {
+                            if site_width > 0 {
+                                let site = site_label(b.site.as_deref(), site_width - SITE_GAP);
+                                spans.push(Span::styled(
+                                    format!("{site:<width$}", width = site_width),
+                                    s_author,
+                                ));
+                            }
+                        } else {
+                            spans.push(Span::raw(" ".repeat(site_width + HANGING_INDENT)));
+                        }
+                        spans.push(Span::styled(text, s_text));
                         Line::from(spans)
                     })
                     .collect();
@@ -2720,6 +2727,50 @@ const TITLE_INDENT: usize = 1;
 const HANGING_INDENT: usize = 2;
 /// Titles longer than this many lines end with an ellipsis.
 const MAX_TITLE_LINES: usize = 3;
+/// Width of the site column, including the gap before the title.
+const SITE_COLUMN: usize = 18;
+/// Blank columns between the site and the title.
+const SITE_GAP: usize = 2;
+/// Below this much room for titles, the site column is hidden.
+const MIN_TITLE_WIDTH: usize = 30;
+
+/// The site column's text: the bookmark's domain without subdomains
+/// (`docs.mcc.mayo.edu` → `mayo.edu`, `www.youtube.com` → `youtube.com`),
+/// keeping three labels for country domains such as `bbc.co.uk`. Cut to
+/// `max` columns with `…`.
+fn site_label(site: Option<&str>, max: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+
+    let host = site
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.')
+        .to_lowercase();
+    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+    let keep = match labels.as_slice() {
+        // bbc.co.uk, abc.net.au: a two-letter country code after a short
+        // second-level label.
+        [.., _, second, tld] if tld.len() == 2 && second.len() <= 3 => 3,
+        _ => 2,
+    };
+    let domain = if labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit())) {
+        // An IP address: keep all of it.
+        labels.join(".")
+    } else {
+        labels[labels.len().saturating_sub(keep)..].join(".")
+    };
+    if domain.width() <= max {
+        return domain;
+    }
+    let mut out = String::new();
+    for c in domain.chars() {
+        if out.width() + 2 > max {
+            break;
+        }
+        out.push(c);
+    }
+    out + "…"
+}
 
 /// Word-wrap `s` to `width` display columns, using at most `max_lines`
 /// lines; overflow is cut with `…`. Words longer than a line are broken.
@@ -2812,74 +2863,6 @@ fn wrap_words_hanging(
     lines
 }
 
-/// Where a title's trailing source suffix begins, e.g. the " - YouTube"
-/// in "Syntakt Synthwave - YouTube" or " | IEEE Xplore". Returns the byte
-/// offset of the separator in `normalized` (the title with whitespace
-/// collapsed). Long tails such as "IT - Internal - ServiceNow CMDB CI
-/// Class: …" are part of the title, not a source, so they are left alone.
-fn title_suffix_start(normalized: &str) -> Option<usize> {
-    const SEPARATORS: [&str; 5] = [" | ", " - ", " · ", " — ", " – "];
-    const MAX_SUFFIX_CHARS: usize = 40;
-    let (pos, sep) = SEPARATORS
-        .iter()
-        .filter_map(|sep| normalized.rfind(sep).map(|p| (p, *sep)))
-        .max_by_key(|&(p, _)| p)?;
-    let suffix = &normalized[pos + sep.len()..];
-    if pos == 0 || suffix.is_empty() || suffix.chars().count() > MAX_SUFFIX_CHARS {
-        return None;
-    }
-    Some(pos)
-}
-
-/// Cut each wrapped line into `(text, is_suffix)` pieces, given the byte
-/// offset `split` in `normalized` where the suffix starts. The lines must
-/// come from wrapping `normalized`: each one is the next stretch of it,
-/// minus the space at a line break, possibly ending in an added `…`. If
-/// that does not hold, the rest is left unstyled rather than miscoloured.
-fn split_lines_at(normalized: &str, lines: &[String], split: usize) -> Vec<Vec<(String, bool)>> {
-    let mut pos = 0;
-    let mut in_sync = true;
-    lines
-        .iter()
-        .map(|line| {
-            if !in_sync {
-                return vec![(line.clone(), false)];
-            }
-            if normalized[pos..].starts_with(' ') && !line.starts_with(' ') {
-                pos += 1;
-            }
-            let rest = &normalized[pos..];
-            let (body, ellipsis) = if rest.starts_with(line.as_str()) {
-                (line.as_str(), "")
-            } else if let Some(body) = line.strip_suffix('…')
-                && rest.starts_with(body)
-            {
-                (body, "…")
-            } else {
-                in_sync = false;
-                return vec![(line.clone(), false)];
-            };
-            let (start, end) = (pos, pos + body.len());
-            pos = end;
-            let mut parts = Vec::new();
-            if split >= end {
-                parts.push((body.to_string(), false));
-            } else if split <= start {
-                parts.push((body.to_string(), true));
-            } else {
-                let cut = split - start;
-                parts.push((body[..cut].to_string(), false));
-                parts.push((body[cut..].to_string(), true));
-            }
-            if let Some(last) = parts.last_mut() {
-                last.0.push_str(ellipsis);
-            }
-            parts
-        })
-        .collect()
-}
-
-/// How many list items, starting at `offset`, fit in `height` rows.
 fn items_that_fit(heights: &[usize], offset: usize, height: usize) -> usize {
     let mut used = 0;
     let mut count = 0;
@@ -3219,65 +3202,32 @@ mod wrap_tests {
     }
 
     #[test]
-    fn title_suffix_is_a_short_trailing_source() {
-        fn suffix(t: &str) -> Option<&str> {
-            title_suffix_start(t).map(|i| &t[i..])
-        }
-        assert_eq!(
-            suffix("Syntakt Synthwave: New Beginning - YouTube"),
-            Some(" - YouTube")
-        );
-        assert_eq!(
-            suffix("207 5th Ave SW #805, Rochester, MN 55902 | MLS# 7097080 | Redfin"),
-            Some(" | Redfin")
-        );
-        assert_eq!(suffix("data - Google Drive"), Some(" - Google Drive"));
-        assert_eq!(
-            suffix("PS-NBI2K.md at main · cloneiq/Awesome-GI-Endoscopy-Datasets"),
-            Some(" · cloneiq/Awesome-GI-Endoscopy-Datasets")
-        );
-        assert_eq!(suffix("TPRM"), None);
-        assert_eq!(
-            suffix(
-                "IT - Internal - ServiceNow CMDB CI Class: Mapped Application Service [cmdb_ci_service_discovered]"
-            ),
-            None,
-            "a long tail is part of the title"
-        );
-        assert_eq!(
-            suffix("PRISM — Procedural Reporting and Intelligence and Statistical Modeling"),
-            None
-        );
+    fn site_column_shows_the_domain_without_subdomains() {
+        let label = |s: &str| site_label(Some(s), 16);
+        assert_eq!(label("mcsm.service-now.com"), "service-now.com");
+        assert_eq!(label("docs.mcc.mayo.edu"), "mayo.edu");
+        assert_eq!(label("www.youtube.com"), "youtube.com");
+        assert_eq!(label("tome.gail-n.caf.mccapp.com"), "mccapp.com");
+        assert_eq!(label("github.com"), "github.com");
+        assert_eq!(label("www.bbc.co.uk"), "bbc.co.uk");
+        assert_eq!(label("localhost"), "localhost");
+        assert_eq!(label("127.0.0.1"), "127.0.0.1");
+        assert_eq!(label("WWW.Example.COM."), "example.com");
+        assert_eq!(site_label(None, 16), "");
+        assert_eq!(site_label(Some(""), 16), "");
     }
 
     #[test]
-    fn suffix_colouring_follows_wrapped_lines() {
-        let title = "User Accounts Access Roles | Mayo Clinic Cloud Documentation";
-        let split = title_suffix_start(title).unwrap();
-        let lines = wrap_words_hanging(title, 30, 28, 3);
+    fn long_domains_are_cut_to_the_column() {
+        let label = site_label(Some("www.mayoclinicplatform.org"), 16);
+        assert_eq!(label, "mayoclinicplatf…");
+        assert_eq!(unicode_width::UnicodeWidthStr::width(label.as_str()), 16);
         assert_eq!(
-            split_lines_at(title, &lines, split),
-            vec![
-                vec![
-                    ("User Accounts Access Roles".to_string(), false),
-                    (" |".to_string(), true)
-                ],
-                vec![("Mayo Clinic Cloud".to_string(), true)],
-                vec![("Documentation".to_string(), true)],
-            ]
+            site_label(Some("towardsdatascience.com"), 16)
+                .chars()
+                .count(),
+            16
         );
-    }
-
-    #[test]
-    fn suffix_colouring_keeps_the_ellipsis() {
-        let title = "Enhancing Lung Cancer Treatment | IEEE Xplore";
-        let split = title_suffix_start(title).unwrap();
-        let lines = wrap_words_hanging(title, 20, 18, 2);
-        let parts = split_lines_at(title, &lines, split);
-        assert_eq!(parts.len(), 2);
-        assert!(parts[1].last().unwrap().0.ends_with('…'));
-        let rejoined: String = parts.iter().flatten().map(|(t, _)| t.as_str()).collect();
-        assert!(rejoined.starts_with("Enhancing Lung"));
     }
 
     #[test]
