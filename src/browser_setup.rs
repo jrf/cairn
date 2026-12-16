@@ -6,9 +6,11 @@
 //!
 //! 1. Writes the unpacked extension, which is embedded in this binary, to
 //!    `~/.local/share/cairn/{chrome,firefox}-extension` so the browser can
-//!    "Load unpacked" from it. Chrome's manifest carries a public `key`, which
-//!    pins the extension ID; Firefox's manifest is derived from Chrome's by
-//!    [`firefox_manifest`], with the ID in `browser_specific_settings`.
+//!    "Load unpacked" from it. Both get the same files and differ only in
+//!    the manifest: `extension/manifest.chrome.json` carries a public `key`,
+//!    which pins the extension ID, and `extension/manifest.firefox.json`
+//!    fixes Firefox's ID with `browser_specific_settings` and runs the
+//!    background as a script rather than a service worker.
 //! 2. Writes a small wrapper script that starts cairn on the library in use
 //!    at install time. Browsers start the host without a shell and add their
 //!    own arguments, so they cannot be given `--library` directly.
@@ -25,17 +27,13 @@ use crate::config::{self, Library};
 use crate::db::Store;
 
 /// The extension's fixed ID, derived from the public `key` in
-/// `extension/manifest.json` (a test checks they agree). Chrome only lets
+/// `extension/manifest.chrome.json` (a test checks they agree). Chrome only lets
 /// this extension start cairn.
 pub const EXTENSION_ID: &str = "apmffhelebkdeealnkhiaohpdmjkphlo";
 
-/// The extension files, embedded so `cairn browser install` can write them
-/// next to the database without needing the source tree.
-const EXTENSION_FILES: &[(&str, &[u8])] = &[
-    (
-        "manifest.json",
-        include_bytes!("../extension/manifest.json"),
-    ),
+/// Files shared by both extensions, embedded so `cairn browser install` can
+/// write them next to the database without needing the source tree.
+const SHARED_FILES: &[(&str, &[u8])] = &[
     (
         "background.js",
         include_bytes!("../extension/background.js"),
@@ -65,6 +63,8 @@ const EXTENSION_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../extension/icons/icon128.png"),
     ),
 ];
+const CHROME_MANIFEST: &[u8] = include_bytes!("../extension/manifest.chrome.json");
+const FIREFOX_MANIFEST: &[u8] = include_bytes!("../extension/manifest.firefox.json");
 
 /// Which extension a browser runs, and how its host manifest names it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -239,35 +239,6 @@ fn host_manifest(family: Family, wrapper: &Path) -> Value {
     manifest
 }
 
-/// Firefox's manifest, from Chrome's: Firefox fixes the extension ID with
-/// `browser_specific_settings` rather than a public key, and runs the
-/// background as a script rather than a service worker.
-fn firefox_manifest() -> Result<Value> {
-    let mut manifest: Value = serde_json::from_slice(include_bytes!("../extension/manifest.json"))
-        .context("extension/manifest.json is not valid JSON")?;
-    let fields = manifest
-        .as_object_mut()
-        .context("extension/manifest.json is not an object")?;
-    fields.remove("key");
-    fields.remove("minimum_chrome_version");
-    fields.insert(
-        "background".into(),
-        json!({ "scripts": ["background.js"], "type": "module" }),
-    );
-    fields.insert(
-        "browser_specific_settings".into(),
-        json!({
-            "gecko": {
-                "id": FIREFOX_EXTENSION_ID,
-                "strict_min_version": "128.0",
-                // Everything stays on this computer.
-                "data_collection_permissions": { "required": ["none"] },
-            }
-        }),
-    );
-    Ok(manifest)
-}
-
 pub fn install(library: &Library) -> Result<()> {
     let cairn = std::env::current_exe()
         .and_then(|p| p.canonicalize())
@@ -341,16 +312,18 @@ pub fn install(library: &Library) -> Result<()> {
     Ok(())
 }
 
-fn write_extension(dir: &Path, family: Family) -> Result<()> {
-    let firefox_manifest = match family {
-        Family::Chrome => None,
-        Family::Firefox => Some(serde_json::to_vec_pretty(&firefox_manifest()?)?),
+/// The extension's files for `family`, as written: the shared files plus
+/// that browser's manifest as `manifest.json`.
+fn extension_files(family: Family) -> impl Iterator<Item = (&'static str, &'static [u8])> {
+    let manifest = match family {
+        Family::Chrome => CHROME_MANIFEST,
+        Family::Firefox => FIREFOX_MANIFEST,
     };
-    for (name, bytes) in EXTENSION_FILES {
-        let bytes = match (&firefox_manifest, *name) {
-            (Some(manifest), "manifest.json") => manifest.as_slice(),
-            _ => bytes,
-        };
+    std::iter::once(("manifest.json", manifest)).chain(SHARED_FILES.iter().copied())
+}
+
+fn write_extension(dir: &Path, family: Family) -> Result<()> {
+    for (name, bytes) in extension_files(family) {
         let path = dir.join(name);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -457,10 +430,8 @@ mod tests {
     #[test]
     fn extension_id_matches_the_manifest_key() {
         use base64::Engine;
-        let manifest: Value =
-            serde_json::from_slice(include_bytes!("../extension/manifest.json")).unwrap();
         let key = base64::engine::general_purpose::STANDARD
-            .decode(manifest["key"].as_str().unwrap())
+            .decode(manifest(CHROME_MANIFEST)["key"].as_str().unwrap())
             .unwrap();
         // Chrome's ID: first 16 bytes of SHA-256(key), hex digits 0-f as a-p.
         let digest = <sha2::Sha256 as sha2::Digest>::digest(&key);
@@ -506,30 +477,79 @@ mod tests {
         assert!(manifest.get("allowed_origins").is_none());
     }
 
+    fn manifest(bytes: &[u8]) -> Value {
+        serde_json::from_slice(bytes).unwrap()
+    }
+
     #[test]
-    fn firefox_manifest_is_chromes_with_a_gecko_id() {
-        let chrome: Value =
-            serde_json::from_slice(include_bytes!("../extension/manifest.json")).unwrap();
-        let firefox = firefox_manifest().unwrap();
+    fn firefox_id_matches_the_manifest() {
+        let firefox = manifest(FIREFOX_MANIFEST);
         assert_eq!(
             firefox["browser_specific_settings"]["gecko"]["id"],
             FIREFOX_EXTENSION_ID
         );
         assert!(firefox.get("key").is_none());
-        assert!(firefox.get("minimum_chrome_version").is_none());
         assert_eq!(firefox["background"]["scripts"], json!(["background.js"]));
         assert!(firefox["background"].get("service_worker").is_none());
-        for same in [
-            "manifest_version",
-            "name",
-            "version",
-            "permissions",
-            "omnibox",
-            "action",
-            "commands",
-            "icons",
-        ] {
-            assert_eq!(firefox[same], chrome[same], "{same} should match Chrome's");
+    }
+
+    #[test]
+    fn both_manifests_describe_the_same_extension() {
+        let chrome = manifest(CHROME_MANIFEST);
+        let firefox = manifest(FIREFOX_MANIFEST);
+        assert_eq!(
+            chrome["background"]["service_worker"],
+            firefox["background"]["scripts"][0]
+        );
+        // Everything except the browser-specific fields.
+        let shared = |mut m: Value| {
+            let fields = m.as_object_mut().unwrap();
+            for browser_only in [
+                "key",
+                "minimum_chrome_version",
+                "background",
+                "browser_specific_settings",
+            ] {
+                fields.remove(browser_only);
+            }
+            m
+        };
+        assert_eq!(
+            shared(chrome),
+            shared(firefox),
+            "manifest.chrome.json and manifest.firefox.json differ"
+        );
+    }
+
+    #[test]
+    fn every_file_the_manifests_reference_is_bundled() {
+        let bundled: Vec<&str> = SHARED_FILES.iter().map(|(name, _)| *name).collect();
+        for bytes in [CHROME_MANIFEST, FIREFOX_MANIFEST] {
+            let m = manifest(bytes);
+            let mut referenced = vec![m["action"]["default_popup"].as_str().unwrap()];
+            referenced.extend(
+                m["icons"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .filter_map(Value::as_str),
+            );
+            referenced.extend(
+                m["action"]["default_icon"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .filter_map(Value::as_str),
+            );
+            referenced.push(
+                m["background"]["service_worker"]
+                    .as_str()
+                    .or_else(|| m["background"]["scripts"][0].as_str())
+                    .unwrap(),
+            );
+            for file in referenced {
+                assert!(bundled.contains(&file), "{file} is not in SHARED_FILES");
+            }
         }
     }
 
@@ -547,12 +567,18 @@ mod tests {
             );
         }
         on_disk.sort();
-        let mut embedded: Vec<String> =
-            EXTENSION_FILES.iter().map(|(n, _)| n.to_string()).collect();
+        let mut embedded: Vec<String> = SHARED_FILES
+            .iter()
+            .map(|(n, _)| n.to_string())
+            .chain([
+                "manifest.chrome.json".into(),
+                "manifest.firefox.json".into(),
+            ])
+            .collect();
         embedded.sort();
         assert_eq!(
             on_disk, embedded,
-            "update EXTENSION_FILES in src/browser.rs"
+            "update SHARED_FILES in src/browser_setup.rs"
         );
     }
 
@@ -560,10 +586,14 @@ mod tests {
     fn export_writes_both_extensions_without_a_host() {
         let temp = tempdir().unwrap();
         export(temp.path()).unwrap();
-        for name in ["chrome", "firefox"] {
+        for (name, family) in [("chrome", Family::Chrome), ("firefox", Family::Firefox)] {
             let dir = temp.path().join(name);
-            for (file, _) in EXTENSION_FILES {
-                assert!(dir.join(file).is_file(), "{name}/{file}");
+            for (file, bytes) in extension_files(family) {
+                assert_eq!(
+                    std::fs::read(dir.join(file)).unwrap(),
+                    bytes,
+                    "{name}/{file}"
+                );
             }
             assert!(!dir.join("cairn-host.sh").exists());
         }

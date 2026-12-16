@@ -57,7 +57,8 @@ ext-package: ext-export
 
 # Needs API keys from https://addons.mozilla.org/developers/addon/api/key/
 # in WEB_EXT_API_KEY and WEB_EXT_API_SECRET. Bump "version" in
-# extension/manifest.json first: each version can be signed once.
+# extension/manifest.firefox.json (and manifest.chrome.json) first: each
+# version can be signed once.
 #
 # Have Mozilla sign the Firefox extension (unlisted) so normal Firefox keeps it
 ext-sign: ext-lint
