@@ -116,6 +116,9 @@ pub struct App {
     change_token: (i64, u64),
     last_change_check: std::time::Instant,
     theme: Theme,
+    /// File of the theme in use: the configured one, or the last one picked
+    /// with `T`. Used to open the picker on it.
+    theme_path: Option<String>,
     input_mode: InputMode,
     should_quit: bool,
     tag_filter: Option<String>,
@@ -292,19 +295,29 @@ struct ThemePopup {
     selected: usize,
     /// The theme in use when the picker opened, restored on Esc.
     original: theme::Theme,
+    /// Catalog path of that theme, if it is in the catalog.
+    original_path: Option<String>,
 }
 
 impl ThemePopup {
-    fn new(catalog_path: Option<&str>, original: theme::Theme) -> Self {
+    /// Open the picker on the theme in use (`current_path`), if the catalog
+    /// lists it; otherwise on the first theme.
+    fn new(catalog_path: Option<&str>, original: theme::Theme, current_path: Option<&str>) -> Self {
         let (names, paths): (Vec<String>, Vec<String>) =
             theme::catalog_entries(catalog_path).into_iter().unzip();
         let filtered = (0..names.len()).collect();
+        let current = current_path.and_then(|current| {
+            paths
+                .iter()
+                .position(|path| theme::same_theme_path(path, current))
+        });
         Self {
+            original_path: current.map(|i| paths[i].clone()),
+            selected: current.unwrap_or(0),
             names,
             paths,
             filter: String::new(),
             filtered,
-            selected: 0,
             original,
         }
     }
@@ -327,7 +340,15 @@ impl ThemePopup {
             })
             .map(|(i, _)| i)
             .collect();
-        self.selected = 0;
+        // With the box cleared again, return to the theme in use.
+        self.selected = match (&self.original_path, self.filter.trim().is_empty()) {
+            (Some(path), true) => self
+                .filtered
+                .iter()
+                .position(|&i| &self.paths[i] == path)
+                .unwrap_or(0),
+            _ => 0,
+        };
     }
 
     fn move_up(&mut self) {
@@ -807,6 +828,9 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
                         continue;
                     }
                     KeyCode::Enter => {
+                        if let Some(path) = popup.selected_path() {
+                            app.theme_path = Some(path.to_string());
+                        }
                         app.theme_popup = None;
                         continue;
                     }
@@ -917,6 +941,7 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
                         app.theme_popup = Some(ThemePopup::new(
                             app.config.theme_catalog.as_deref(),
                             app.theme,
+                            app.theme_path.as_deref(),
                         ));
                     }
                     (KeyCode::Char('c'), KeyModifiers::NONE) => {
@@ -1028,6 +1053,7 @@ impl App {
             change_token,
             last_change_check: std::time::Instant::now(),
             theme,
+            theme_path: config.theme.clone(),
             input_mode: InputMode::Browse,
             should_quit: false,
             tag_filter: None,
@@ -3449,6 +3475,7 @@ mod wrap_tests {
             filtered: (0..names.len()).collect(),
             selected: 0,
             original: theme::Theme::default(),
+            original_path: None,
         }
     }
 
@@ -3478,6 +3505,77 @@ mod wrap_tests {
         popup.filter = "zzz".into();
         popup.rebuild();
         assert_eq!(popup.selected_path(), None);
+    }
+
+    /// A catalog file listing `names` as `<dir>/<name>.toml`, returning the
+    /// catalog path and the theme paths.
+    fn catalog(dir: &std::path::Path, names: &[&str]) -> (String, Vec<String>) {
+        let paths: Vec<String> = names
+            .iter()
+            .map(|n| {
+                let path = dir.join(format!("{n}.toml"));
+                std::fs::write(&path, "").unwrap();
+                path.to_str().unwrap().to_string()
+            })
+            .collect();
+        let list: Vec<String> = paths.iter().map(|p| format!("{p:?}")).collect();
+        let catalog = dir.join("catalog.toml");
+        std::fs::write(&catalog, format!("themes = [{}]", list.join(", "))).unwrap();
+        (catalog.to_str().unwrap().to_string(), paths)
+    }
+
+    #[test]
+    fn theme_picker_opens_on_the_theme_in_use() {
+        let temp = tempfile::tempdir().unwrap();
+        let (cat, paths) = catalog(temp.path(), &["fire", "ocean", "tokyo-night-moon"]);
+        let popup = ThemePopup::new(Some(&cat), theme::Theme::default(), Some(&paths[2]));
+        assert_eq!(popup.selected_path(), Some(paths[2].as_str()));
+
+        // Not in the catalog, or no theme configured: the first entry.
+        let other = temp.path().join("elsewhere.toml");
+        std::fs::write(&other, "").unwrap();
+        let popup = ThemePopup::new(
+            Some(&cat),
+            theme::Theme::default(),
+            Some(other.to_str().unwrap()),
+        );
+        assert_eq!(popup.selected, 0);
+        assert_eq!(popup.original_path, None);
+        let popup = ThemePopup::new(Some(&cat), theme::Theme::default(), None);
+        assert_eq!(popup.selected, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn theme_picker_matches_the_theme_through_a_symlink() {
+        // ~/.config/themes/x.toml is often a link into a dotfiles repo.
+        let temp = tempfile::tempdir().unwrap();
+        let (cat, paths) = catalog(temp.path(), &["fire", "ocean"]);
+        let link = temp.path().join("linked.toml");
+        std::os::unix::fs::symlink(&paths[1], &link).unwrap();
+        let popup = ThemePopup::new(
+            Some(&cat),
+            theme::Theme::default(),
+            Some(link.to_str().unwrap()),
+        );
+        assert_eq!(popup.selected_path(), Some(paths[1].as_str()));
+    }
+
+    #[test]
+    fn clearing_the_theme_filter_returns_to_the_theme_in_use() {
+        let temp = tempfile::tempdir().unwrap();
+        let (cat, paths) = catalog(temp.path(), &["fire", "ocean", "sunset"]);
+        let mut popup = ThemePopup::new(Some(&cat), theme::Theme::default(), Some(&paths[2]));
+        popup.filter = "o".into();
+        popup.rebuild();
+        assert_eq!(
+            popup.selected_path(),
+            Some(paths[1].as_str()),
+            "first match"
+        );
+        popup.filter.clear();
+        popup.rebuild();
+        assert_eq!(popup.selected_path(), Some(paths[2].as_str()));
     }
 
     #[test]

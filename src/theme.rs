@@ -218,6 +218,17 @@ pub fn catalog_entries(configured_catalog: Option<&str>) -> Vec<(String, String)
         .collect()
 }
 
+/// Whether two configured theme paths name the same file, after expanding
+/// `~/` and following symlinks (dotfiles often link `~/.config/themes/*`).
+pub fn same_theme_path(a: &str, b: &str) -> bool {
+    let home = dirs::home_dir().unwrap_or_default();
+    let resolve = |p: &str| {
+        let path = expand_home(&home, p);
+        std::fs::canonicalize(&path).unwrap_or(path)
+    };
+    resolve(a) == resolve(b)
+}
+
 fn expand_home(home: &Path, configured_path: &str) -> std::path::PathBuf {
     configured_path
         .strip_prefix("~/")
