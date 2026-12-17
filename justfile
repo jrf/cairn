@@ -16,6 +16,10 @@ check:
     cargo clippy
     cargo fmt --check
 
+# Everything CI runs (fmt, check, clippy -D warnings, tests)
+check-all:
+    ./scripts/check-all
+
 fmt:
     cargo fmt
 
