@@ -453,3 +453,144 @@ fn json_errors_are_json_too() {
     // Nothing was emptied or changed by the refused commands.
     assert_eq!(titles(&sandbox.json(&["list"])).len(), 3);
 }
+
+#[test]
+fn update_changes_fields_and_tags_and_reports_what_changed() {
+    let sandbox = Sandbox::new();
+    sample(&sandbox);
+    let slug = slug_for(&sandbox.library, "https://go.dev/tour/");
+
+    let data = sandbox.json(&[
+        "update",
+        &slug,
+        "--title",
+        "The Go Tour",
+        "--remove-tag",
+        "lang",
+        "--add-tag",
+        "Go Lang",
+        "--year",
+        "2024",
+    ]);
+    assert_eq!(data["applied"], true);
+    assert_eq!(data["changed"], true);
+    assert_eq!(
+        data["changes"],
+        serde_json::json!([
+            { "field": "title", "before": "A Tour of Go", "after": "The Go Tour" },
+            { "field": "year", "before": null, "after": 2024 },
+            { "field": "tags", "before": ["lang"], "after": ["go-lang"] },
+        ])
+    );
+    // Saved, and the slug is still the handle.
+    let shown = sandbox.json(&["show", &slug]);
+    assert_eq!(shown["title"], "The Go Tour");
+    assert_eq!(shown["tags"], serde_json::json!(["go-lang"]));
+    assert_eq!(
+        titles(&sandbox.json(&["search", "#go-lang"])["results"]),
+        ["The Go Tour"]
+    );
+    assert_eq!(titles(&sandbox.json(&["list", "--tag", "lang"])).len(), 1);
+
+    // By URL, clearing a field.
+    let data = sandbox.json(&["update", "https://go.dev/tour/", "--clear-year"]);
+    assert_eq!(data["bookmark"]["year"], serde_json::Value::Null);
+
+    // Plain output lists each change.
+    let out = sandbox.cairn(&["update", &slug, "--add-tag", "tutorial"]);
+    assert!(out.status.success());
+    assert_eq!(
+        text(&out.stdout),
+        format!("Updated {slug}:\n  tags: go-lang → go-lang, tutorial\n")
+    );
+}
+
+#[test]
+fn update_dry_run_saves_nothing() {
+    let sandbox = Sandbox::new();
+    sample(&sandbox);
+    let slug = slug_for(&sandbox.library, "https://go.dev/tour/");
+
+    let data = sandbox.json(&["update", &slug, "--title", "Renamed", "--dry-run"]);
+    assert_eq!(
+        (data["changed"].as_bool(), data["applied"].as_bool()),
+        (Some(true), Some(false))
+    );
+    assert_eq!(
+        data["bookmark"]["title"], "Renamed",
+        "the preview shows the result"
+    );
+    assert_eq!(sandbox.json(&["show", &slug])["title"], "A Tour of Go");
+
+    let out = sandbox.cairn(&["update", &slug, "--title", "Renamed", "-n"]);
+    assert!(text(&out.stdout).starts_with("Would update"));
+    assert!(text(&out.stderr).contains("nothing saved"));
+    assert_eq!(sandbox.json(&["show", &slug])["title"], "A Tour of Go");
+}
+
+#[test]
+fn update_that_changes_nothing_succeeds_with_a_warning_where_useful() {
+    let sandbox = Sandbox::new();
+    sample(&sandbox);
+    let slug = slug_for(&sandbox.library, "https://go.dev/tour/");
+
+    let out = sandbox.cairn(&[
+        "--json",
+        "update",
+        &slug,
+        "--add-tag",
+        "LANG",
+        "--remove-tag",
+        "absent",
+    ]);
+    assert!(out.status.success());
+    let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (
+            reply["data"]["changed"].as_bool(),
+            reply["data"]["applied"].as_bool()
+        ),
+        (Some(false), Some(false))
+    );
+    assert_eq!(
+        reply["warnings"],
+        serde_json::json!(["Not tagged absent, so nothing to remove"])
+    );
+    let out = sandbox.cairn(&["update", &slug, "--title", "A Tour of Go"]);
+    assert_eq!(text(&out.stdout), format!("No changes: {slug}\n"));
+}
+
+#[test]
+fn update_refuses_bad_or_conflicting_changes() {
+    let sandbox = Sandbox::new();
+    sample(&sandbox);
+    let go = slug_for(&sandbox.library, "https://go.dev/tour/");
+
+    let error = sandbox.json_error(&["update", &go]);
+    assert!(error.contains("No changes requested"), "{error}");
+    let error = sandbox.json_error(&["update", &go, "--title", " "]);
+    assert!(error.contains("empty"), "{error}");
+    let error = sandbox.json_error(&["update", &go, "--url", "not a url"]);
+    assert!(error.contains("Invalid URL"), "{error}");
+    // Two bookmarks can't share a URL.
+    let error = sandbox.json_error(&["update", &go, "--url", "https://doc.rust-lang.org/book/"]);
+    assert!(
+        error.contains("Another bookmark already has this URL"),
+        "{error}"
+    );
+    let error = sandbox.json_error(&["update", "nope", "--title", "x"]);
+    assert!(error.contains("No bookmark nope"), "{error}");
+    // Trashed bookmarks aren't updated.
+    assert!(sandbox.cairn(&["rm", "--yes", &go]).status.success());
+    let error = sandbox.json_error(&["update", &go, "--title", "x"]);
+    assert!(error.contains("No bookmark"), "{error}");
+
+    // clap rejects contradictory flags before anything runs.
+    let rust = slug_for(&sandbox.library, "https://doc.rust-lang.org/book/");
+    let out = sandbox.cairn(&["update", &rust, "--year", "2020", "--clear-year"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        sandbox.json(&["show", &rust])["title"],
+        "The Rust Programming Language"
+    );
+}
