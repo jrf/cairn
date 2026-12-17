@@ -208,6 +208,7 @@ dependencies = [
  "crossterm 0.28.1",
  "dirs",
  "dom_smoothie",
+ "libc",
  "nucleo-matcher",
  "ratatui",
  "reqwest",

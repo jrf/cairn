@@ -27,3 +27,6 @@ url = "2"
 base64 = "0.22"
 sha2 = "0.10"
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

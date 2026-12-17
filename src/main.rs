@@ -14,7 +14,7 @@ mod tui;
 mod urls;
 mod validate;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -171,6 +171,7 @@ fn main() -> Result<()> {
     match cli.command {
         None => {
             let initial = (!cli.query.is_empty()).then(|| cli.query.join(" "));
+            require_terminal_for_tui(initial.as_deref())?;
             let store = open_store(&library)?;
             tui::browse(&config, library, store, initial.as_deref())
         }
@@ -237,9 +238,32 @@ fn open_store(library: &Library) -> Result<Store> {
     Store::open(path)
 }
 
+/// The TUI draws on `/dev/tty`, so without this check it would take over the
+/// terminal of whatever started cairn (a script, an editor, an AI agent) and
+/// wait for keys that never come. Refuse unless cairn is being used directly
+/// from a terminal.
+fn require_terminal_for_tui(query: Option<&str>) -> Result<()> {
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        return Ok(());
+    }
+    let what = match query {
+        Some(query) => format!("`cairn {}` opens", query),
+        None => "`cairn` with no command opens".to_string(),
+    };
+    bail!(
+        "{what} the interactive browser, which needs a terminal for input and output.\n\
+         For scripts, use a subcommand instead (see `cairn --help`)."
+    );
+}
+
+/// Ask a yes/no question on the terminal. Without a terminal there is no one
+/// to answer, so this fails rather than guessing either way; `--yes` skips it.
 fn confirm(prompt: &str) -> Result<bool> {
-    print!("{} [y/N] ", prompt);
-    std::io::stdout().flush()?;
+    if !std::io::stdin().is_terminal() {
+        bail!("{prompt}\nNo terminal to confirm on; re-run with --yes to go ahead.");
+    }
+    eprint!("{} [y/N] ", prompt);
+    std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
