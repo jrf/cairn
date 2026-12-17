@@ -853,10 +853,7 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
                         app.filter.push(c);
                         app.rebuild_filter();
                     }
-                    (KeyCode::Backspace, _) => {
-                        app.filter.pop();
-                        app.rebuild_filter();
-                    }
+                    (KeyCode::Backspace, _) => app.search_backspace(),
                     (KeyCode::Up, _)
                     | (KeyCode::Char('p'), KeyModifiers::CONTROL)
                     | (KeyCode::Char('k'), KeyModifiers::CONTROL) => app.move_up(),
@@ -927,6 +924,7 @@ fn run_event_loop(terminal: &mut Term, app: &mut App, tty_ctl: &mut File) -> Res
                         app.tag_filter = None;
                         app.rebuild_filter();
                     }
+                    (KeyCode::Backspace, _) => app.search_backspace(),
                     (KeyCode::Enter, _) => {
                         app.action_open();
                     }
@@ -1059,6 +1057,15 @@ impl App {
         }
 
         Ok(app)
+    }
+
+    /// Backspace in the search bar, which shows `[tag] text`: delete the
+    /// last character of the text, and once the text is empty, the tag.
+    fn search_backspace(&mut self) {
+        if self.filter.pop().is_none() && self.tag_filter.take().is_none() {
+            return;
+        }
+        self.rebuild_filter();
     }
 
     fn rebuild_filter(&mut self) {
@@ -2556,6 +2563,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             ("I", "Reindex library"),
             ("V", "Validate library (read-only)"),
             ("c", "Clear search and tag filter"),
+            ("backspace", "Delete search text, then the tag"),
             ("t", "Browse tags"),
             ("w", "Switch library"),
             ("T", "Switch theme"),
@@ -2569,6 +2577,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             ("^d / ^u", "Half-page down / up"),
             ("^f / ^b", "Page down / up"),
             ("^t", "Browse tags"),
+            ("backspace", "Delete search text, then the tag"),
             ("tab / ^a", "Load filter into Add bar"),
             ("enter", "Confirm search"),
         ];
@@ -3228,6 +3237,37 @@ mod tag_filter_tests {
         assert_eq!(app.tag_filter.as_deref(), Some("gan"));
         assert_eq!(app.filtered_indices.len(), 1);
         assert!(!app.flash.as_ref().unwrap().0.contains("filter cleared"));
+    }
+
+    #[test]
+    fn backspace_deletes_the_search_text_then_the_tag() {
+        let (_temp, mut app) = app_with(&[
+            ("https://a.example/", &["ibd"]),
+            ("https://b.example/", &[]),
+        ]);
+        filter_by(&mut app, "ibd");
+        app.filter = "ab".into();
+        app.rebuild_filter();
+
+        app.search_backspace();
+        assert_eq!(
+            (app.filter.as_str(), app.tag_filter.as_deref()),
+            ("a", Some("ibd"))
+        );
+        app.search_backspace();
+        assert_eq!(
+            (app.filter.as_str(), app.tag_filter.as_deref()),
+            ("", Some("ibd"))
+        );
+        assert_eq!(app.filtered_indices.len(), 1);
+
+        app.search_backspace();
+        assert_eq!(app.tag_filter, None);
+        assert_eq!(app.filtered_indices.len(), 2, "the whole library shows");
+
+        // Nothing left to delete: harmless.
+        app.search_backspace();
+        assert_eq!((app.filter.as_str(), app.tag_filter.as_deref()), ("", None));
     }
 
     #[test]
