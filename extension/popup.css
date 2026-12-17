@@ -158,18 +158,32 @@ button { font: inherit; }
   border-radius: 3px;
 }
 
-/* --- Links between the save popup and search --- */
-
 #status { flex: 1; }
 
+/* Add/Edit | Search: which view the popup shows; click the other to switch. */
 .switch {
-  color: var(--dim);
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 5px;
+  background: var(--bg-raised);
   font-weight: normal;
   font-size: 12px;
+}
+
+.switch[hidden] { display: none; }
+
+.switch a,
+.switch span {
+  padding: 1px 8px;
+  border-radius: 3px;
+  color: var(--dim);
   text-decoration: none;
 }
 
-.switch:hover { color: var(--accent); }
+.switch a:hover { color: var(--accent); }
+
+.switch .on { background: var(--border); color: var(--text); }
 
 /* --- Search page --- */
 

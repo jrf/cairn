@@ -1,7 +1,7 @@
 // Search the cairn library and open a bookmark. Runs as the toolbar popup
-// (search shortcut, or "Search" in the save popup, with "Add" to go back)
-// and as an ordinary tab (search.html?q=… from the address bar when
-// nothing matched).
+// (search shortcut, or the Add/Edit | Search switch in the save popup) and
+// as an ordinary tab (search.html?q=… from the address bar when nothing
+// matched).
 
 import { ask, isSaveable } from "./cairn.js";
 
@@ -17,13 +17,32 @@ const state = {
   timer: null,
 };
 
-const asPopup = !new URLSearchParams(location.search).has("tab");
+const params = new URLSearchParams(location.search);
+const asPopup = !params.has("tab");
 if (!asPopup) document.body.classList.add("in-tab");
-// In the toolbar popup, "Add" switches back to saving the current page. A
-// search tab has no page of its own to save, so it has no link.
-$("open-add").hidden = !asPopup;
 
-const initial = new URLSearchParams(location.search).get("q") || "";
+// In the popup, the Add/Edit | Search switch returns to the current tab's
+// save (or edit) view. A tab opened from the address bar has no view to go
+// back to, so it has no switch.
+$("switch").hidden = !asPopup;
+const from = params.get("from") === "edit" ? "Edit" : "Add";
+$("back").textContent = from;
+$("back").title = `Back to ${from === "Edit" ? "editing" : "saving"} this page (alt+←)`;
+function back() {
+  location.href = "popup.html";
+}
+$("back").addEventListener("click", (event) => {
+  event.preventDefault();
+  back();
+});
+document.addEventListener("keydown", (event) => {
+  if (asPopup && event.altKey && event.key === "ArrowLeft") {
+    event.preventDefault();
+    back();
+  }
+});
+
+const initial = params.get("q") || "";
 $("query").value = initial;
 $("query").focus();
 search(initial);
