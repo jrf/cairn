@@ -60,6 +60,7 @@ function showSaved(bookmark, verb = "Already in cairn") {
   state.bookmark = bookmark;
   state.tags = [...bookmark.tags];
   setStatus(verb, "ok");
+  $("mode").textContent = "Edit";
   $("done").textContent = "Done";
   $("remove").hidden = false;
   $("saved-hint").textContent =
@@ -186,10 +187,12 @@ document.addEventListener("keydown", (event) => {
 $("done").addEventListener("click", () => finish());
 
 // Switch this popup to the search page. Edits to a saved bookmark are
-// written first; a page not saved yet stays unsaved.
+// written first; a page not saved yet stays unsaved. The search page's
+// switch names this view ("Add" or "Edit") to come back to.
 $("open-search").addEventListener("click", async (event) => {
   event.preventDefault();
-  if (await flush()) location.href = "search.html";
+  const from = $("mode").textContent === "Edit" ? "edit" : "add";
+  if (await flush()) location.href = `search.html?from=${from}`;
 });
 
 $("remove").addEventListener("click", async () => {
