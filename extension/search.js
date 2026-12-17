@@ -1,6 +1,7 @@
 // Search the cairn library and open a bookmark. Runs as the toolbar popup
-// (search shortcut, or "Search" in the save popup) and as an ordinary tab
-// (search.html?q=… from the address bar when nothing matched).
+// (search shortcut, or "Search" in the save popup, with "Add" to go back)
+// and as an ordinary tab (search.html?q=… from the address bar when
+// nothing matched).
 
 import { ask, isSaveable } from "./cairn.js";
 
@@ -18,6 +19,9 @@ const state = {
 
 const asPopup = !new URLSearchParams(location.search).has("tab");
 if (!asPopup) document.body.classList.add("in-tab");
+// In the toolbar popup, "Add" switches back to saving the current page. A
+// search tab has no page of its own to save, so it has no link.
+$("open-add").hidden = !asPopup;
 
 const initial = new URLSearchParams(location.search).get("q") || "";
 $("query").value = initial;
