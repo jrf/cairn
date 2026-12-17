@@ -35,6 +35,7 @@ cairn search '#reading' -n 5           # #tag narrows; -n limits (default 20, 0 
 cairn list --tag reading               # every bookmark (or with these tags), newest first
 cairn show <slug-or-url>               # one bookmark in full; --article adds the page text
 cairn add https://example.com/article  # save immediately, then fetch metadata
+cairn update <slug-or-url> --title T --add-tag a --remove-tag b   # --dry-run to preview
 cairn import bookmarks.html            # import a browser bookmark export
 cairn import urls.txt -t reading       # import a URL list, tagging each bookmark
 cairn tag list                         # tags with bookmark counts
@@ -69,7 +70,7 @@ library — are skipped, so re-running an import is safe.
 
 ## Scripts and AI agents
 
-`search`, `list`, `show`, `add`, `tag list`, `tag rename`, `rm`, `restore`,
+`search`, `list`, `show`, `update`, `add`, `tag list`, `tag rename`, `rm`, `restore`,
 `trash list` and `libraries` take `--json` and print one object on stdout,
 the same shape as grimoire's:
 
@@ -86,7 +87,16 @@ so stdout is only the result. A bookmark's `slug` is the handle for `show`,
 ```
 cairn search --json 'rust async' -n 5 | jq -r '.data.results[] | "\(.slug) \(.url)"'
 cairn add --json https://example.com/article   # data: {created, bookmark}
+cairn update --json <slug> --add-tag reading   # data: {slug, changed, applied, changes, bookmark}
 ```
+
+`update` sets `--title`, `--url`, `--description`, `--author` (repeatable;
+replaces the list), `--site` and `--year`, clears them with `--clear-…`, and
+adds or removes tags with `--add-tag`/`--remove-tag` (removals first). Each
+entry in `changes` is `{field, before, after}`. It saves only if the bookmark
+is unchanged since it was read, so an edit made meanwhile in the TUI or the
+extension is not overwritten. Updating to the values a bookmark already has
+succeeds with `changed: false`.
 
 Without a terminal, cairn never waits for input: `cairn QUERY` (which would
 open the TUI) fails with a pointer to the subcommands, and `rm` and `trash

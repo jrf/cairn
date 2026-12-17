@@ -72,6 +72,45 @@ enum Command {
         #[arg(long)]
         article: bool,
     },
+    /// Change a bookmark's title, URL, tags or other details
+    #[command(after_help = "Examples:\n  \
+        cairn update example-com-attention --title 'Attention' --add-tag ml\n  \
+        cairn update https://example.com/a --remove-tag inbox --year 2017 --dry-run")]
+    Update {
+        /// Its slug (from `list` or `search`) or its URL
+        bookmark: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// Point the bookmark at a different URL (its slug stays the same)
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long, conflicts_with = "description")]
+        clear_description: bool,
+        /// Replace the author list (repeatable)
+        #[arg(long = "author", value_name = "AUTHOR")]
+        authors: Vec<String>,
+        #[arg(long, conflicts_with = "authors")]
+        clear_authors: bool,
+        #[arg(long)]
+        site: Option<String>,
+        #[arg(long, conflicts_with = "site")]
+        clear_site: bool,
+        #[arg(long)]
+        year: Option<u16>,
+        #[arg(long, conflicts_with = "year")]
+        clear_year: bool,
+        /// Add a tag (repeatable)
+        #[arg(long = "add-tag", value_name = "TAG")]
+        add_tags: Vec<String>,
+        /// Remove a tag (repeatable); done before --add-tag
+        #[arg(long = "remove-tag", value_name = "TAG")]
+        remove_tags: Vec<String>,
+        /// Show what would change without saving
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     /// Save a URL and fetch metadata when available
     Add {
         /// URL to bookmark
@@ -248,6 +287,38 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 Command::List { tags, limit } => cmd_list(&store, &tags, limit, json),
                 Command::Show { bookmark, article } => cmd_show(&store, &bookmark, article, json),
+                Command::Update {
+                    bookmark,
+                    title,
+                    url,
+                    description,
+                    clear_description,
+                    authors,
+                    clear_authors,
+                    site,
+                    clear_site,
+                    year,
+                    clear_year,
+                    add_tags,
+                    remove_tags,
+                    dry_run,
+                } => {
+                    let edits = cli::Edits {
+                        url,
+                        title,
+                        description,
+                        clear_description,
+                        authors,
+                        clear_authors,
+                        site,
+                        clear_site,
+                        year,
+                        clear_year,
+                        add_tags,
+                        remove_tags,
+                    };
+                    cmd_update(&mut store, &bookmark, &edits, dry_run, json)
+                }
                 Command::Add { url } => cmd_add(&mut store, &url, json),
                 Command::Import {
                     file,
@@ -297,6 +368,7 @@ impl Command {
             Command::Search { .. }
             | Command::List { .. }
             | Command::Show { .. }
+            | Command::Update { .. }
             | Command::Add { .. }
             | Command::Tag { .. }
             | Command::Libraries
@@ -461,6 +533,87 @@ fn cmd_show(store: &Store, wanted: &str, article: bool, json: bool) -> Result<()
         (None, true, _) => eprintln!("\n(no saved page text)"),
         (None, false, true) => eprintln!("\n(saved page text: add --article to print it)"),
         (None, false, false) => {}
+    }
+    Ok(())
+}
+
+fn cmd_update(
+    store: &mut Store,
+    wanted: &str,
+    edits: &cli::Edits,
+    dry_run: bool,
+    json: bool,
+) -> Result<()> {
+    let record = cli::find(store, wanted)?;
+    let (updated, warnings) = edits.apply(&record.bookmark)?;
+    let changes = cli::changes(&record.bookmark, &updated)?;
+    let apply = !dry_run && !changes.is_empty();
+    let result = if apply {
+        // Saved against the version just read, so a change made meanwhile
+        // (in the TUI, the extension) is refused rather than overwritten.
+        let saved = store
+            .update(record.id, record.version, &updated)
+            .map_err(|e| {
+                if db::is_stale_write(&e) {
+                    anyhow::anyhow!(
+                        "{} changed while updating it; run the command again",
+                        record.slug
+                    )
+                } else {
+                    e
+                }
+            })?;
+        cli::BookmarkRecord::new(store, saved)?
+    } else {
+        let mut preview = cli::BookmarkRecord::new(store, record)?;
+        preview.bookmark = updated;
+        preview
+    };
+
+    if json {
+        let data = json!({
+            "slug": result.slug,
+            "changed": !changes.is_empty(),
+            "applied": apply,
+            "changes": changes,
+            "bookmark": result,
+        });
+        return cli::print_json_with_warnings(data, warnings);
+    }
+    for warning in &warnings {
+        eprintln!("{warning}");
+    }
+    if changes.is_empty() {
+        println!("No changes: {}", result.slug);
+        return Ok(());
+    }
+    let verb = if apply { "Updated" } else { "Would update" };
+    println!("{verb} {}:", result.slug);
+    let show = |value: &serde_json::Value| match value {
+        serde_json::Value::Null => "(none)".to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(items) if items.is_empty() => "(none)".to_string(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|i| {
+                i.as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| i.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.to_string(),
+    };
+    for change in &changes {
+        println!(
+            "  {}: {} → {}",
+            change.field,
+            show(&change.before),
+            show(&change.after)
+        );
+    }
+    if dry_run {
+        eprintln!("Dry run: nothing saved.");
     }
     Ok(())
 }
