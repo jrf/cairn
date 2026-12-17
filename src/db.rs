@@ -240,6 +240,19 @@ impl Store {
             .next())
     }
 
+    /// Ids of bookmarks with saved page text (the same test as `article`),
+    /// without reading the text itself.
+    pub fn ids_with_article(&self) -> Result<std::collections::HashSet<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM bookmarks
+                 WHERE trim(coalesce(article, ''), ' ' || char(9, 10, 13)) != ''",
+        )?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
     pub fn article(&self, id: i64) -> Result<Option<String>> {
         Ok(self
             .conn

@@ -127,42 +127,12 @@ impl From<&Record> for SearchHit {
     }
 }
 
-/// Bookmarks matching `query`, ranked exactly as the TUI ranks them.
-/// Words starting with `#` narrow to bookmarks with that tag. An empty
-/// query lists the newest bookmarks.
+/// Bookmarks matching `query` (see `search::find`), at most `limit`.
 fn search(store: &Store, query: &str, limit: usize) -> Result<(Vec<SearchHit>, usize)> {
     let limit = limit.clamp(1, MAX_SEARCH_RESULTS);
-    let records = store.list()?; // newest first
-    let mut tags = Vec::new();
-    let mut words = Vec::new();
-    for word in query.split_whitespace() {
-        match word.strip_prefix('#') {
-            Some(tag) => tags.extend(db::normalize_tag(tag)),
-            None => words.push(word),
-        }
-    }
-    let text = words.join(" ");
-    let candidates = (0..records.len()).filter(|&i| {
-        tags.iter()
-            .all(|tag| records[i].bookmark.tags.iter().any(|t| t == tag))
-    });
-    let ordered: Vec<usize> = if text.is_empty() {
-        candidates.collect()
-    } else {
-        let ids: Vec<i64> = records.iter().map(|r| r.id).collect();
-        let displays: Vec<String> = records
-            .iter()
-            .map(|r| crate::search::display_text(&r.bookmark))
-            .collect();
-        let fts = store.search(&text)?;
-        crate::search::rank(&text, candidates, &ids, &displays, &fts)
-    };
-    let total = ordered.len();
-    let hits = ordered
-        .into_iter()
-        .take(limit)
-        .map(|i| SearchHit::from(&records[i]))
-        .collect();
+    let records = crate::search::find(store, query)?;
+    let total = records.len();
+    let hits = records.iter().take(limit).map(SearchHit::from).collect();
     Ok((hits, total))
 }
 

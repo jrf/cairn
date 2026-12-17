@@ -67,6 +67,82 @@ impl Sandbox {
         assert!(out.status.success(), "import failed: {}", text(&out.stderr));
         slug_for(&self.library, url)
     }
+
+    /// Save bookmarks with titles, tags and dates, as a browser export does.
+    /// `(url, title, tags, unix time added)`.
+    fn save_all(&self, bookmarks: &[(&str, &str, &str, u64)]) {
+        let mut html = String::from("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n");
+        for (url, title, tags, added) in bookmarks {
+            html.push_str(&format!(
+                "<DT><A HREF=\"{url}\" ADD_DATE=\"{added}\" TAGS=\"{tags}\">{title}</A>\n"
+            ));
+        }
+        html.push_str("</DL><p>\n");
+        let file = self.home.join("bookmarks.html");
+        std::fs::write(&file, html).unwrap();
+        let out = self.cairn(&["import", path(&file)]);
+        assert!(out.status.success(), "import failed: {}", text(&out.stderr));
+    }
+
+    /// `cairn --json args…`: must exit 0 with `ok: true`; returns `data`.
+    fn json(&self, args: &[&str]) -> serde_json::Value {
+        let mut all = vec!["--json"];
+        all.extend_from_slice(args);
+        let out = self.cairn(&all);
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {}", text(&out.stdout)));
+        assert!(out.status.success(), "{reply:#}");
+        assert_eq!(reply["ok"], true, "{reply:#}");
+        assert_eq!(reply["errors"], serde_json::json!([]));
+        reply["data"].clone()
+    }
+
+    /// `cairn --json args…`: must exit 1 with `ok: false`; returns the error.
+    fn json_error(&self, args: &[&str]) -> String {
+        let mut all = vec!["--json"];
+        all.extend_from_slice(args);
+        let out = self.cairn(&all);
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {}", text(&out.stdout)));
+        assert_eq!(out.status.code(), Some(1), "{reply:#}");
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["data"], serde_json::Value::Null);
+        reply["errors"][0].as_str().unwrap().to_string()
+    }
+}
+
+/// Three bookmarks, oldest first: Rust (tags rust, lang), Go (lang), and a
+/// cooking page (no tags).
+fn sample(sandbox: &Sandbox) {
+    sandbox.save_all(&[
+        (
+            "https://doc.rust-lang.org/book/",
+            "The Rust Programming Language",
+            "rust,lang",
+            1_700_000_000,
+        ),
+        (
+            "https://go.dev/tour/",
+            "A Tour of Go",
+            "lang",
+            1_710_000_000,
+        ),
+        (
+            "https://example.com/bread",
+            "Sourdough bread at home",
+            "",
+            1_720_000_000,
+        ),
+    ]);
+}
+
+fn titles(results: &serde_json::Value) -> Vec<&str> {
+    results
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["title"].as_str().unwrap())
+        .collect()
 }
 
 /// Start the child in a new session, so it has no controlling terminal and
@@ -178,4 +254,202 @@ fn emptying_the_trash_without_a_terminal_or_yes_fails_and_deletes_nothing() {
         .query_row("SELECT count(*) FROM bookmarks", [], |row| row.get(0))
         .unwrap();
     assert_eq!(left, 0);
+}
+
+#[test]
+fn search_ranks_matches_and_narrows_by_tag() {
+    let sandbox = Sandbox::new();
+    sample(&sandbox);
+
+    let data = sandbox.json(&["search", "rust"]);
+    assert_eq!(data["total"], 1);
+    assert_eq!(titles(&data["results"]), ["The Rust Programming Language"]);
+    let hit = &data["results"][0];
+    assert_eq!(hit["url"], "https://doc.rust-lang.org/book/");
+    assert_eq!(hit["tags"], serde_json::json!(["rust", "lang"]), "as given");
+    assert!(hit["slug"].as_str().unwrap().len() > 3);
+    assert_eq!(hit["has_article"], false);
+
+    // `#tag` alone lists that tag's bookmarks, newest first.
+    let data = sandbox.json(&["search", "#lang"]);
+    assert_eq!(
+        titles(&data["results"]),
+        ["A Tour of Go", "The Rust Programming Language"]
+    );
+    // Tag and words together. Matching is fuzzy as in the TUI ("tour" is also
+    // t-o-u-r in "The Rust…"), but the real match comes first.
+    let data = sandbox.json(&["search", "#lang", "tour"]);
+    assert_eq!(titles(&data["results"])[0], "A Tour of Go");
+    // --limit caps results but `total` still counts every match.
+    let data = sandbox.json(&["search", "#lang", "-n", "1"]);
+    assert_eq!(
+        (data["total"].as_u64(), titles(&data["results"]).len()),
+        (Some(2), 1)
+    );
+
+    let data = sandbox.json(&["search", "qqqzzzx"]);
+    assert_eq!(data["total"], 0);
+    assert_eq!(data["results"], serde_json::json!([]));
+}
+
+#[test]
+fn search_and_list_print_one_slug_and_title_per_line() {
+    let sandbox = Sandbox::new();
+    sample(&sandbox);
+
+    let out = sandbox.cairn(&["list"]);
+    assert!(out.status.success());
+    let lines: Vec<String> = text(&out.stdout).lines().map(String::from).collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].ends_with("\tSourdough bread at home"), "{lines:?}");
+    assert!(lines[2].ends_with("\tThe Rust Programming Language  [rust, lang]"));
+    let slug = lines[2].split('\t').next().unwrap();
+    assert!(
+        sandbox.cairn(&["show", slug]).status.success(),
+        "slug column is usable"
+    );
+
+    let out = sandbox.cairn(&["search", "#lang", "-n", "1"]);
+    assert_eq!(text(&out.stdout).lines().count(), 1);
+    assert!(
+        text(&out.stderr).contains("1 of 2 matches"),
+        "the note is on stderr"
+    );
+}
+
+#[test]
+fn list_is_newest_first_and_filters_by_every_tag_given() {
+    let sandbox = Sandbox::new();
+    sample(&sandbox);
+
+    let data = sandbox.json(&["list"]);
+    assert_eq!(
+        titles(&data),
+        [
+            "Sourdough bread at home",
+            "A Tour of Go",
+            "The Rust Programming Language"
+        ]
+    );
+    assert_eq!(
+        titles(&sandbox.json(&["list", "-n", "1"])),
+        ["Sourdough bread at home"]
+    );
+    assert_eq!(titles(&sandbox.json(&["list", "--tag", "lang"])).len(), 2);
+    assert_eq!(
+        titles(&sandbox.json(&["list", "-t", "lang", "-t", "rust"])),
+        ["The Rust Programming Language"]
+    );
+    // Tags are matched the way they are stored (lowercase).
+    assert_eq!(titles(&sandbox.json(&["list", "--tag", "LANG"])).len(), 2);
+    assert_eq!(
+        sandbox.json(&["list", "--tag", "nothing"]),
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn show_finds_a_bookmark_by_slug_or_url() {
+    let sandbox = Sandbox::new();
+    sample(&sandbox);
+    let slug = slug_for(&sandbox.library, "https://go.dev/tour/");
+
+    let by_slug = sandbox.json(&["show", &slug]);
+    assert_eq!(by_slug["title"], "A Tour of Go");
+    assert_eq!(by_slug["slug"], slug.as_str());
+    assert!(by_slug.get("article").is_none(), "only with --article");
+    // The URL needn't match exactly: same page, as duplicate detection sees it.
+    let by_url = sandbox.json(&["show", "http://www.go.dev/tour/?utm_source=x"]);
+    assert_eq!(by_url["slug"], slug.as_str());
+
+    let out = sandbox.cairn(&["show", &slug]);
+    assert!(text(&out.stdout).starts_with("A Tour of Go\n  url:    https://go.dev/tour/\n"));
+
+    let error = sandbox.json_error(&["show", "no-such-bookmark"]);
+    assert!(error.contains("No bookmark no-such-bookmark"), "{error}");
+    let error = sandbox.json_error(&["show", "https://elsewhere.example/"]);
+    assert!(
+        error.contains("No bookmark https://elsewhere.example/"),
+        "{error}"
+    );
+}
+
+#[test]
+fn show_article_prints_the_saved_page_text() {
+    let sandbox = Sandbox::new();
+    sample(&sandbox);
+    let slug = slug_for(&sandbox.library, "https://example.com/bread");
+    let db = rusqlite::Connection::open(&sandbox.library).unwrap();
+    db.execute(
+        "UPDATE bookmarks SET article = 'Mix flour and water.' WHERE slug = ?1",
+        [&slug],
+    )
+    .unwrap();
+    drop(db);
+
+    let data = sandbox.json(&["show", &slug]);
+    assert_eq!(data["has_article"], true);
+    assert!(data.get("article").is_none());
+    assert_eq!(
+        sandbox.json(&["show", "--article", &slug])["article"],
+        "Mix flour and water."
+    );
+    assert_eq!(sandbox.json(&["list", "-n", "1"])[0]["has_article"], true);
+
+    let out = sandbox.cairn(&["show", &slug, "--article"]);
+    assert!(
+        text(&out.stdout).ends_with("\nMix flour and water.\n"),
+        "{}",
+        text(&out.stdout)
+    );
+    let out = sandbox.cairn(&["show", &slug]);
+    assert!(!text(&out.stdout).contains("flour"));
+    assert!(text(&out.stderr).contains("--article"));
+}
+
+#[test]
+fn json_covers_tags_trash_and_restore() {
+    let sandbox = Sandbox::new();
+    sample(&sandbox);
+
+    assert_eq!(
+        sandbox.json(&["tag", "list"]),
+        serde_json::json!([{ "name": "lang", "count": 2 }, { "name": "rust", "count": 1 }])
+    );
+
+    let slug = slug_for(&sandbox.library, "https://go.dev/tour/");
+    let error = sandbox.json_error(&["rm", &slug]);
+    assert!(error.contains("--yes"), "{error}");
+    assert!(!in_trash(&sandbox.library, &slug));
+
+    let data = sandbox.json(&["rm", "--yes", &slug]);
+    assert_eq!(
+        data,
+        serde_json::json!({ "trashed": slug, "title": "A Tour of Go" })
+    );
+    assert_eq!(titles(&sandbox.json(&["trash", "list"])), ["A Tour of Go"]);
+    assert_eq!(titles(&sandbox.json(&["list"])).len(), 2);
+
+    assert_eq!(sandbox.json(&["restore", &slug])["title"], "A Tour of Go");
+    assert_eq!(sandbox.json(&["trash", "list"]), serde_json::json!([]));
+}
+
+#[test]
+fn json_errors_are_json_too() {
+    let sandbox = Sandbox::new();
+    sample(&sandbox);
+
+    // Commands that only print reports refuse --json instead of ignoring it.
+    for args in [
+        &["reindex"][..],
+        &["validate"],
+        &["trash", "empty", "--yes"],
+    ] {
+        let error = sandbox.json_error(args);
+        assert!(error.contains("not supported"), "{args:?}: {error}");
+    }
+    let error = sandbox.json_error(&["attention"]);
+    assert!(error.contains("needs a command"), "{error}");
+    // Nothing was emptied or changed by the refused commands.
+    assert_eq!(titles(&sandbox.json(&["list"])).len(), 3);
 }
