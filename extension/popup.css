@@ -158,18 +158,18 @@ button { font: inherit; }
   border-radius: 3px;
 }
 
-/* --- Save popup: link to search --- */
+/* --- Links between the save popup and search --- */
 
 #status { flex: 1; }
 
-#open-search {
+.switch {
   color: var(--dim);
   font-weight: normal;
   font-size: 12px;
   text-decoration: none;
 }
 
-#open-search:hover { color: var(--accent); }
+.switch:hover { color: var(--accent); }
 
 /* --- Search page --- */
 
