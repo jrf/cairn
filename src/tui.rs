@@ -1272,6 +1272,7 @@ impl App {
         };
         match self.store.trash(confirm.id) {
             Ok(()) => {
+                let tag_before = self.tag_filter.clone();
                 self.reload_entries();
                 let visible = self.filtered_indices.len();
                 if visible == 0 {
@@ -1280,13 +1281,14 @@ impl App {
                     let pos = self.list_state.selected().unwrap_or(0).min(visible - 1);
                     self.list_state.select(Some(pos));
                 }
-                self.flash = Some((
-                    format!(
-                        "Moved to trash: {}  (cairn restore {})",
-                        confirm.title, confirm.slug
-                    ),
-                    std::time::Instant::now(),
-                ));
+                let mut message = format!(
+                    "Moved to trash: {}  (cairn restore {})",
+                    confirm.title, confirm.slug
+                );
+                if let Some(tag) = tag_before.filter(|_| self.tag_filter.is_none()) {
+                    message.push_str(&format!("; [{tag}] is empty, filter cleared"));
+                }
+                self.flash = Some((message, std::time::Instant::now()));
             }
             Err(e) => {
                 self.flash = Some((format!("Delete failed: {}", e), std::time::Instant::now()));
@@ -1593,6 +1595,19 @@ impl App {
             }
         }
         self.all_tags = tag_set.into_iter().collect();
+        // A tag exists only while a bookmark has it. If the filtered tag's
+        // last bookmark was deleted or retagged (here or elsewhere), drop
+        // the filter rather than leave an empty list behind a tag that is
+        // no longer in the tag list.
+        if let Some(tag) = &self.tag_filter
+            && !self.all_tags.contains(tag)
+        {
+            self.flash = Some((
+                format!("No bookmarks left in [{}]; tag filter cleared", tag),
+                std::time::Instant::now(),
+            ));
+            self.tag_filter = None;
+        }
         self.rebuild_filter();
     }
 
@@ -3131,6 +3146,108 @@ fn draw_dedup(
             .wrap(Wrap { trim: false }),
         chunks[1],
     );
+}
+
+#[cfg(test)]
+mod tag_filter_tests {
+    use super::*;
+    use crate::db::NewBookmark;
+
+    /// An app over a fresh library holding `(url, tags)` bookmarks.
+    fn app_with(bookmarks: &[(&str, &[&str])]) -> (tempfile::TempDir, App) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lib.db");
+        let mut store = Store::open(&path).unwrap();
+        for (url, tags) in bookmarks {
+            store
+                .add(NewBookmark::new(Bookmark {
+                    url: url.to_string(),
+                    title: url.to_string(),
+                    tags: tags.iter().map(|t| t.to_string()).collect(),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        let config: AppConfig = toml::from_str("").unwrap();
+        let library = Library { name: None, path };
+        let app = App::new(&config, library, store, None).unwrap();
+        (temp, app)
+    }
+
+    fn filter_by(app: &mut App, tag: &str) {
+        app.tag_filter = Some(tag.to_string());
+        app.rebuild_filter();
+    }
+
+    fn trash_selected(app: &mut App) {
+        app.action_delete_prompt();
+        app.confirm_delete();
+    }
+
+    #[test]
+    fn deleting_a_tags_last_bookmark_clears_the_tag_filter() {
+        let (_temp, mut app) = app_with(&[
+            ("https://a.example/", &["gan"]),
+            ("https://b.example/", &["other"]),
+        ]);
+        filter_by(&mut app, "gan");
+        assert_eq!(app.filtered_indices.len(), 1);
+
+        trash_selected(&mut app);
+
+        assert_eq!(app.tag_filter, None);
+        assert_eq!(app.all_tags, vec!["other".to_string()]);
+        assert_eq!(
+            app.filtered_indices.len(),
+            1,
+            "the rest of the library shows"
+        );
+        assert!(app.list_state.selected().is_some());
+        let (flash, _) = app.flash.as_ref().unwrap();
+        assert!(flash.starts_with("Moved to trash"), "{flash}");
+        assert!(flash.contains("[gan] is empty, filter cleared"), "{flash}");
+
+        // The tag list no longer offers the deleted tag, and picking another
+        // tag from it works.
+        let popup = TagPopup::new(&app.all_tags, &app.entries, &app.tag_filter);
+        assert_eq!(popup.filtered_tags, vec!["(all)", "other"]);
+        filter_by(&mut app, "other");
+        assert_eq!(app.filtered_indices.len(), 1);
+    }
+
+    #[test]
+    fn the_tag_filter_stays_while_the_tag_has_bookmarks() {
+        let (_temp, mut app) = app_with(&[
+            ("https://a.example/", &["gan"]),
+            ("https://b.example/", &["gan"]),
+            ("https://c.example/", &[]),
+        ]);
+        filter_by(&mut app, "gan");
+        trash_selected(&mut app);
+
+        assert_eq!(app.tag_filter.as_deref(), Some("gan"));
+        assert_eq!(app.filtered_indices.len(), 1);
+        assert!(!app.flash.as_ref().unwrap().0.contains("filter cleared"));
+    }
+
+    #[test]
+    fn a_tag_emptied_by_another_program_clears_the_filter_on_reload() {
+        let (_temp, mut app) = app_with(&[("https://a.example/", &["gan"])]);
+        filter_by(&mut app, "gan");
+        // Retag it behind the TUI's back, as the browser popup would.
+        let record = app.store.list().unwrap().remove(0);
+        let mut bookmark = record.bookmark.clone();
+        bookmark.tags = vec!["vision".into()];
+        app.store
+            .update(record.id, record.version, &bookmark)
+            .unwrap();
+
+        app.reload_entries();
+
+        assert_eq!(app.tag_filter, None);
+        assert_eq!(app.filtered_indices.len(), 1);
+        assert!(app.flash.as_ref().unwrap().0.contains("[gan]"));
+    }
 }
 
 #[cfg(test)]
