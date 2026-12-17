@@ -86,8 +86,11 @@ async function search(query) {
 
 function render(query, total) {
   const shown = state.results.length;
+  // An empty query lists the newest bookmarks under a heading; a search
+  // shows how many matched.
+  $("list-label").hidden = Boolean(query.trim()) || shown === 0;
   $("count").textContent = !query.trim()
-    ? "recent"
+    ? ""
     : total > shown
       ? `${shown} of ${total}`
       : `${total}`;

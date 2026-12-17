@@ -207,6 +207,16 @@ body.search header span:nth-child(2) { flex: 1; }
   outline: none;
 }
 
+#list-label {
+  margin: 10px 2px 0;
+  color: var(--dim);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+#list-label + #results { margin-top: 4px; }
+
 #results {
   list-style: none;
   margin: 8px 0 0;
