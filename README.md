@@ -30,6 +30,10 @@ just install
 ```
 cairn                                  # browse library
 cairn rust                             # browse with "rust" pre-filled
+cairn search rust async                # best matches, one "slug<TAB>title" per line
+cairn search '#reading' -n 5           # #tag narrows; -n limits (default 20, 0 = all)
+cairn list --tag reading               # every bookmark (or with these tags), newest first
+cairn show <slug-or-url>               # one bookmark in full; --article adds the page text
 cairn add https://example.com/article  # save immediately, then fetch metadata
 cairn import bookmarks.html            # import a browser bookmark export
 cairn import urls.txt -t reading       # import a URL list, tagging each bookmark
@@ -62,6 +66,33 @@ line (`-` reads stdin). Folder names become tags (browser containers such as
 Imports are offline by default; pass `--fetch` to also fetch metadata and article
 text, or `--dry-run` to preview. Duplicates — within the file or against the
 library — are skipped, so re-running an import is safe.
+
+## Scripts and AI agents
+
+`search`, `list`, `show`, `add`, `tag list`, `tag rename`, `rm`, `restore`,
+`trash list` and `libraries` take `--json` and print one object on stdout,
+the same shape as grimoire's:
+
+```json
+{ "ok": true, "data": …, "warnings": [], "errors": [] }
+```
+
+On failure the exit code is 1 and the object is `{"ok": false, "data": null,
+"errors": ["…"]}`. Notes for people (such as "3 of 40 matches") go to stderr,
+so stdout is only the result. A bookmark's `slug` is the handle for `show`,
+`rm` and `restore`; `show` also accepts its URL. `search` returns
+`{"total", "results"}`, ranked as in the TUI.
+
+```
+cairn search --json 'rust async' -n 5 | jq -r '.data.results[] | "\(.slug) \(.url)"'
+cairn add --json https://example.com/article   # data: {created, bookmark}
+```
+
+Without a terminal, cairn never waits for input: `cairn QUERY` (which would
+open the TUI) fails with a pointer to the subcommands, and `rm` and `trash
+empty` fail unless given `--yes`. Commands that print reports for people
+(`import`, `reindex`, `validate`, `backup`, …) refuse `--json` instead of
+ignoring it.
 
 ## Chrome extension
 

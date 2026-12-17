@@ -1,6 +1,7 @@
 mod browser;
 mod browser_setup;
 mod capture;
+mod cli;
 mod config;
 mod db;
 mod fetch;
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use serde_json::json;
 
 use config::{Config, Library};
 use db::{AddResult, Store};
@@ -36,10 +38,40 @@ struct Cli {
     /// Library to use: a name from [libraries] in config.toml, or a .db path
     #[arg(short = 'L', long, global = true, value_name = "NAME|PATH")]
     library: Option<String>,
+
+    /// Print one JSON object on stdout: {ok, data, warnings, errors}
+    #[arg(long, global = true)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Search titles, sites, URLs, descriptions and saved page text, best match first
+    Search {
+        /// Words to find; `#tag` keeps only bookmarks with that tag
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// Return at most this many; 0 for all
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// List bookmarks, newest first
+    List {
+        /// Only bookmarks with this tag (repeat to require several)
+        #[arg(short, long = "tag")]
+        tags: Vec<String>,
+        /// Return at most this many (default: all)
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+    },
+    /// Show one bookmark in full
+    Show {
+        /// Its slug (from `list` or `search`) or its URL
+        bookmark: String,
+        /// Also print the saved page text
+        #[arg(long)]
+        article: bool,
+    },
     /// Save a URL and fetch metadata when available
     Add {
         /// URL to bookmark
@@ -158,6 +190,7 @@ fn main() -> Result<()> {
             command: None,
             query: vec![],
             library: None,
+            json: false,
         });
         let config = Config::load()?;
         let library = config.resolve_library(cli.library.as_deref())?;
@@ -165,8 +198,32 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    let json = cli.json;
+    if let Err(error) = run(cli) {
+        if json {
+            cli::print_json_error(&error);
+        } else {
+            eprintln!("Error: {error:#}");
+        }
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<()> {
     let config = Config::load()?;
     let library = config.resolve_library(cli.library.as_deref())?;
+    let json = cli.json;
+
+    if json {
+        match &cli.command {
+            None => bail!("--json needs a command, e.g. `cairn search --json WORDS`"),
+            Some(command) if !command.supports_json() => {
+                bail!("--json is not supported by this command yet")
+            }
+            Some(_) => {}
+        }
+    }
 
     match cli.command {
         None => {
@@ -175,7 +232,7 @@ fn main() -> Result<()> {
             let store = open_store(&library)?;
             tui::browse(&config, library, store, initial.as_deref())
         }
-        Some(Command::Libraries) => cmd_libraries(&config, &library),
+        Some(Command::Libraries) => cmd_libraries(&config, &library, json),
         Some(Command::Browser { action }) => match action {
             BrowserAction::Install => browser_setup::install(&library),
             BrowserAction::Uninstall => browser_setup::uninstall(),
@@ -186,27 +243,35 @@ fn main() -> Result<()> {
         Some(command) => {
             let mut store = open_store(&library)?;
             match command {
-                Command::Add { url } => cmd_add(&mut store, &url),
+                Command::Search { query, limit } => {
+                    cmd_search(&store, &query.join(" "), limit, json)
+                }
+                Command::List { tags, limit } => cmd_list(&store, &tags, limit, json),
+                Command::Show { bookmark, article } => cmd_show(&store, &bookmark, article, json),
+                Command::Add { url } => cmd_add(&mut store, &url, json),
                 Command::Import {
                     file,
                     tags,
                     fetch,
                     dry_run,
                 } => cmd_import(&mut store, &file, tags, fetch, dry_run),
-                Command::Tag { action } => cmd_tag(&mut store, action),
+                Command::Tag { action } => cmd_tag(&mut store, action, json),
                 Command::Reindex => {
                     let count = store.rebuild_search()?;
                     println!("Indexed {} bookmarks.", count);
                     Ok(())
                 }
                 Command::Validate { fix } => validate::run(&mut store, fix),
-                Command::Rm { slug, yes } => cmd_rm(&mut store, &slug, yes),
+                Command::Rm { slug, yes } => cmd_rm(&mut store, &slug, yes, json),
                 Command::Restore { slug } => {
                     let record = store.restore(&slug)?;
+                    if json {
+                        return cli::print_json(cli::BookmarkRecord::new(&store, record)?);
+                    }
                     println!("Restored: {}", record.bookmark.title);
                     Ok(())
                 }
-                Command::Trash { action } => cmd_trash(&mut store, action),
+                Command::Trash { action } => cmd_trash(&mut store, action, json),
                 Command::Backup { dest } => {
                     store.backup_to(&dest)?;
                     println!(
@@ -220,6 +285,30 @@ fn main() -> Result<()> {
                     unreachable!()
                 }
             }
+        }
+    }
+}
+
+impl Command {
+    /// Commands whose output `--json` turns into data. The others print
+    /// reports for people and refuse `--json` rather than ignore it.
+    fn supports_json(&self) -> bool {
+        match self {
+            Command::Search { .. }
+            | Command::List { .. }
+            | Command::Show { .. }
+            | Command::Add { .. }
+            | Command::Tag { .. }
+            | Command::Libraries
+            | Command::Rm { .. }
+            | Command::Restore { .. } => true,
+            Command::Trash { action } => matches!(action, TrashAction::List),
+            Command::Import { .. }
+            | Command::Migrate { .. }
+            | Command::Reindex
+            | Command::Validate { .. }
+            | Command::Backup { .. }
+            | Command::Browser { .. } => false,
         }
     }
 }
@@ -269,25 +358,145 @@ fn confirm(prompt: &str) -> Result<bool> {
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
-fn cmd_add(store: &mut Store, input: &str) -> Result<()> {
-    match capture::capture_url(store, input)? {
-        AddResult::Existing(record) => {
-            println!(
-                "Already saved: {}  ({})",
-                record.bookmark.title, record.slug
-            );
-        }
-        AddResult::Created(record) => {
-            match capture::enrich_saved_bookmark(store, &record) {
-                Ok(enriched) => println!("Added: {}", enriched.bookmark.title),
-                Err(error) => {
-                    println!("Saved: {}", record.bookmark.url);
-                    eprintln!("Metadata fetch failed: {}", error);
-                }
+/// One line per bookmark for people: slug, then title, tab-separated so the
+/// slug is easy to cut out.
+fn print_record_line(record: &cli::BookmarkRecord) {
+    let tags = if record.bookmark.tags.is_empty() {
+        String::new()
+    } else {
+        format!("  [{}]", record.bookmark.tags.join(", "))
+    };
+    println!("{}\t{}{}", record.slug, record.bookmark.title, tags);
+}
+
+fn records(store: &Store, records: Vec<db::Record>) -> Result<Vec<cli::BookmarkRecord>> {
+    let with_article = store.ids_with_article()?;
+    Ok(records
+        .into_iter()
+        .map(|r| {
+            let has_article = with_article.contains(&r.id);
+            cli::BookmarkRecord::from_record(r, has_article)
+        })
+        .collect())
+}
+
+fn cmd_search(store: &Store, query: &str, limit: usize, json: bool) -> Result<()> {
+    let mut found = search::find(store, query)?;
+    let total = found.len();
+    if limit > 0 {
+        found.truncate(limit);
+    }
+    let found = records(store, found)?;
+    if json {
+        return cli::print_json(json!({ "total": total, "results": found }));
+    }
+    for record in &found {
+        print_record_line(record);
+    }
+    if found.len() < total {
+        eprintln!("({} of {} matches; --limit 0 for all)", found.len(), total);
+    } else if total == 0 {
+        eprintln!("No bookmarks match.");
+    }
+    Ok(())
+}
+
+fn cmd_list(store: &Store, tags: &[String], limit: Option<usize>, json: bool) -> Result<()> {
+    let mut wanted = Vec::new();
+    for tag in tags {
+        wanted.push(db::normalize_tag(tag).with_context(|| format!("Not a tag: {tag:?}"))?);
+    }
+    let mut found: Vec<db::Record> = store
+        .list()?
+        .into_iter()
+        .filter(|r| wanted.iter().all(|t| r.bookmark.tags.contains(t)))
+        .collect();
+    if let Some(limit) = limit {
+        found.truncate(limit);
+    }
+    let found = records(store, found)?;
+    if json {
+        return cli::print_json(found);
+    }
+    for record in &found {
+        print_record_line(record);
+    }
+    Ok(())
+}
+
+fn cmd_show(store: &Store, wanted: &str, article: bool, json: bool) -> Result<()> {
+    let record = cli::find(store, wanted)?;
+    let id = record.id;
+    let mut record = cli::BookmarkRecord::new(store, record)?;
+    if article {
+        record.article = store.article(id)?;
+    }
+    if json {
+        return cli::print_json(record);
+    }
+    let b = &record.bookmark;
+    println!("{}", b.title);
+    println!("  url:    {}", b.url);
+    println!("  slug:   {}", record.slug);
+    if let Some(site) = &b.site {
+        println!("  site:   {}", site);
+    }
+    if !b.authors.is_empty() {
+        println!("  by:     {}", b.authors.join(", "));
+    }
+    if let Some(year) = b.year {
+        println!("  year:   {}", year);
+    }
+    if !b.tags.is_empty() {
+        println!("  tags:   {}", b.tags.join(", "));
+    }
+    if let Some(added) = &b.added {
+        println!("  added:  {}", added);
+    }
+    if let Some(description) = &b.description {
+        println!("\n{}", description);
+    }
+    match (&record.article, article, record.has_article) {
+        (Some(text), _, _) => println!("\n{}", text.trim_end()),
+        (None, true, _) => eprintln!("\n(no saved page text)"),
+        (None, false, true) => eprintln!("\n(saved page text: add --article to print it)"),
+        (None, false, false) => {}
+    }
+    Ok(())
+}
+
+fn cmd_add(store: &mut Store, input: &str, json: bool) -> Result<()> {
+    let (record, created, warnings) = match capture::capture_url(store, input)? {
+        AddResult::Existing(record) => (record, false, Vec::new()),
+        AddResult::Created(record) => match capture::enrich_saved_bookmark(store, &record) {
+            Ok(enriched) => (enriched, true, Vec::new()),
+            Err(error) => {
+                let warning = format!("Saved, but fetching the page failed: {error:#}");
+                (record, true, vec![warning])
             }
-            println!("  → {}", record.slug);
+        },
+    };
+    if json {
+        let record = cli::BookmarkRecord::new(store, record)?;
+        let data = json!({ "created": created, "bookmark": record });
+        return cli::print_json_with_warnings(data, warnings);
+    }
+    if !created {
+        println!(
+            "Already saved: {}  ({})",
+            record.bookmark.title, record.slug
+        );
+        return Ok(());
+    }
+    if warnings.is_empty() {
+        println!("Added: {}", record.bookmark.title);
+    } else {
+        println!("Saved: {}", record.bookmark.url);
+        for warning in warnings {
+            eprintln!("{warning}");
         }
     }
+    println!("  → {}", record.slug);
     Ok(())
 }
 
@@ -413,10 +622,17 @@ fn cmd_migrate(library: &Library, source: &Path, merge: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_tag(store: &mut Store, action: TagAction) -> Result<()> {
+fn cmd_tag(store: &mut Store, action: TagAction, json: bool) -> Result<()> {
     match action {
         TagAction::List => {
             let tags = store.tags()?;
+            if json {
+                let tags: Vec<_> = tags
+                    .iter()
+                    .map(|t| json!({ "name": t.name, "count": t.count }))
+                    .collect();
+                return cli::print_json(tags);
+            }
             let width = tags
                 .iter()
                 .map(|t| t.count.to_string().len())
@@ -429,16 +645,22 @@ fn cmd_tag(store: &mut Store, action: TagAction) -> Result<()> {
         TagAction::Rename { old, new } => {
             let n = store.rename_tag(&old, &new)?;
             let new = db::normalize_tag(&new).unwrap_or(new);
+            if json {
+                return cli::print_json(json!({ "old": old, "new": new, "bookmarks": n }));
+            }
             println!("Renamed {} → {} on {} bookmarks.", old, new, n);
         }
     }
     Ok(())
 }
 
-fn cmd_rm(store: &mut Store, slug: &str, yes: bool) -> Result<()> {
+fn cmd_rm(store: &mut Store, slug: &str, yes: bool, json: bool) -> Result<()> {
     let record = store
         .get_by_slug(slug)?
         .with_context(|| format!("No bookmark named {}", slug))?;
+    if json && !yes {
+        bail!("rm --json needs --yes (there is no one to confirm with)");
+    }
     if !yes
         && !confirm(&format!(
             "Move \"{}\" ({}) to trash?",
@@ -449,15 +671,21 @@ fn cmd_rm(store: &mut Store, slug: &str, yes: bool) -> Result<()> {
         return Ok(());
     }
     store.trash(record.id)?;
+    if json {
+        return cli::print_json(json!({ "trashed": slug, "title": record.bookmark.title }));
+    }
     println!("Moved to trash: {}", record.bookmark.title);
     println!("  Restore with: cairn restore {}", slug);
     Ok(())
 }
 
-fn cmd_trash(store: &mut Store, action: TrashAction) -> Result<()> {
+fn cmd_trash(store: &mut Store, action: TrashAction, json: bool) -> Result<()> {
     match action {
         TrashAction::List => {
             let trash = store.list_trash()?;
+            if json {
+                return cli::print_json(records(store, trash)?);
+            }
             if trash.is_empty() {
                 println!("Trash is empty.");
             }
@@ -481,10 +709,25 @@ fn cmd_trash(store: &mut Store, action: TrashAction) -> Result<()> {
     Ok(())
 }
 
-fn cmd_libraries(config: &Config, current: &Library) -> Result<()> {
+fn cmd_libraries(config: &Config, current: &Library, json: bool) -> Result<()> {
     let mut libraries = config.libraries();
     if !libraries.iter().any(|lib| lib.path == current.path) {
         libraries.insert(0, current.clone());
+    }
+    if json {
+        let libraries: Vec<_> = libraries
+            .iter()
+            .map(|lib| {
+                let bookmarks = Store::open_existing(&lib.path).and_then(|s| s.count()).ok();
+                json!({
+                    "name": lib.name,
+                    "path": lib.path,
+                    "current": lib.path == current.path,
+                    "bookmarks": bookmarks,
+                })
+            })
+            .collect();
+        return cli::print_json(libraries);
     }
     let width = libraries
         .iter()
